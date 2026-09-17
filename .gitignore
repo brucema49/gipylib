@@ -9,6 +9,7 @@ issue/
 tools/
 memory/
 phone/
+problem/
 tests/
 skills/motion.md
 skills/NHC_ZUPT.md
@@ -21,4 +22,5 @@ tools/
 *.rslt
 *.pyc
 *.json
+*.nav
 
