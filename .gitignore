@@ -26,7 +26,16 @@ Data19_20201214_HG4930_CAR_Opensky/
 skills/motion.md
 skills/NHC_ZUPT.md
 skills/robust.md
-tools/
+config/
+library/
+.superpowers/sdd/
+
+# Project directories excluded from version control.
+.vscode/
+exp-8-26/
+
+.gitignore
+rtkrcv.nav
 *.stat
 *.txt
 *.ini
@@ -35,4 +44,3 @@ tools/
 *.pyc
 *.json
 *.nav
-
