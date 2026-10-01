@@ -6,9 +6,10 @@ Configure and process the local `phone1515` dataset using the established RTD-TC
 
 ## Approach
 
-Create a dataset-local `phone1515/rtdtc.yaml` based on `phone/rtdtc.yaml`. Change only dataset and output paths:
+Create a dataset-local `phone1515/rtdtc.yaml` based on `phone/rtdtc.yaml`. The source rover log is RINEX 3.01 with a nonstandard integer clock field appended to epoch records; the project decoder rejects versions below 3.02. Preserve that source and create a compatible RINEX 3.05 working copy at `phone1515/gnss_log.25o` for the configured rover input. Change only dataset and output paths in the copied config:
 
-- Rover observations: `phone1515/gnss_log.obs`
+- Rover source observations: `phone1515/gnss_log.obs`
+- Rover solver observations: `phone1515/gnss_log.25o`
 - Base observations: `phone1515/base.25o`
 - Navigation data: `phone1515/Test2400_R_20252400000_01D_MN.rnx`
 - IMU data: `phone1515/phone_imu_euroc.csv`
@@ -22,7 +23,7 @@ Use `phone1515/hm4ref.pos` as the reference. Match results by GPS week and neare
 
 ## Completion criteria
 
-- The local config points to the four `phone1515` input files and writes RTD-TC output under `phone1515/output`.
+- The local config points to the four `phone1515` dataset inputs, including the compatible rover working copy, and writes RTD-TC output under `phone1515/output`.
 - The configured base ECEF coordinates exactly match `phone/rtdtc.yaml`.
 - The RTD-TC run produces a nonempty `.rslt` file.
 - Evaluation reports matched reference epochs and produces both plots under `phone1515/plot`.
