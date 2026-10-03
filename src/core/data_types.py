@@ -161,3 +161,23 @@ class SensorData:
     imu: Optional[ImuMeasurement] = None
     gnss_solution: Optional[GnssSolution] = None
     gnss_raw: Optional[tuple] = None          # (obsr, obsb, nav) 原始观测 (TC 模式)
+
+
+@dataclass(frozen=True)
+class GnssEpochEvent:
+    """GNSS scheduler event; a masked event carries its time but no observation."""
+    timestamp: float
+    masked: bool
+    payload: Optional[SensorData]
+
+    def __post_init__(self) -> None:
+        timestamp = float(self.timestamp)
+        if not np.isfinite(timestamp):
+            raise ValueError("GNSS epoch event timestamp must be finite")
+        if not isinstance(self.masked, bool):
+            raise TypeError("GNSS epoch event masked must be a boolean")
+        if self.masked and self.payload is not None:
+            raise ValueError("a masked GNSS epoch event cannot carry a payload")
+        if self.payload is not None and not isinstance(self.payload, SensorData):
+            raise TypeError("GNSS epoch event payload must be SensorData or None")
+        object.__setattr__(self, "timestamp", timestamp)

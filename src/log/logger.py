@@ -24,7 +24,8 @@ from queue import Queue, Empty
 from threading import Thread
 
 from src.core.thread_control import ThreadControl
-from src.core.data_types import SensorData, ImuMeasurement
+from src.core.data_types import GnssEpochEvent, SensorData, ImuMeasurement
+from src.core.time_utils import unix_to_gpst
 from src.log.aligned_writer import AlignedWriter
 from src.log.aligner import Aligner
 
@@ -36,6 +37,72 @@ logger = logging.getLogger(__name__)
 # contain the pre-update state.  This tolerance only orders equal-time
 # events; it does not resample or alter either sensor timestamp.
 _GNSS_IMU_TIME_TOLERANCE_S = 1.0e-6
+
+
+class _GnssMaskRun:
+    """Track one logger's mask-window transitions and epoch count."""
+
+    def __init__(self, name: str, policy):
+        self.name = name
+        self.policy = policy
+        self.active = False
+        self.active_window = None
+        self.awaiting_recovery = False
+        self.recovery_window_end = None
+        self.masked_epochs = 0
+
+    @staticmethod
+    def _format_time(timestamp: float) -> str:
+        week, sow = unix_to_gpst(timestamp)
+        return f"{week}:{sow:.3f}"
+
+    def observe(self, item) -> None:
+        if self.policy is None or not isinstance(item, GnssEpochEvent):
+            return
+        if item.masked:
+            self.masked_epochs += 1
+            if not self.active:
+                self.active = True
+                self.active_window = self.policy.window_for(item.timestamp)
+                self.awaiting_recovery = True
+                self.recovery_window_end = (
+                    self.active_window[1] if self.active_window is not None
+                    else item.timestamp)
+                window = self.active_window or (item.timestamp, item.timestamp)
+                logger.info(
+                    "%s GNSS mask start: %s..%s",
+                    self.name, self._format_time(window[0]),
+                    self._format_time(window[1]))
+        elif self.active:
+            end = (self.active_window[1]
+                   if self.active_window is not None else item.timestamp)
+            logger.info("%s GNSS mask end: %s", self.name,
+                        self._format_time(end))
+            self.active = False
+            self.active_window = None
+
+    def check_runtime(self, timestamp: float, last_update_time) -> None:
+        if self.policy is not None and self.awaiting_recovery:
+            self.policy.check_runtime(timestamp, last_update_time)
+
+    def observe_success(self, last_update_time) -> None:
+        if (self.awaiting_recovery and last_update_time is not None
+                and self.recovery_window_end is not None
+                and float(last_update_time) >= self.recovery_window_end):
+            self.awaiting_recovery = False
+            self.recovery_window_end = None
+
+    def finish(self) -> None:
+        if self.policy is None:
+            return
+        if self.active:
+            end = (self.active_window[1]
+                   if self.active_window is not None else 0.0)
+            logger.info("%s GNSS mask end at EOF: %s", self.name,
+                        self._format_time(end))
+            self.active = False
+        logger.info("%s GNSS mask summary: masked_epochs=%d",
+                    self.name, self.masked_epochs)
 
 
 class Logger(Thread):
@@ -54,7 +121,7 @@ class Logger(Thread):
     def __init__(self, imu_queue: Queue, gnss_queue: Queue,
                  writer: AlignedWriter, aligner: Aligner,
                  control: ThreadControl, gnss_writer=None,
-                 lc_stream=None):
+                 lc_stream=None, gnss_mask_policy=None):
         Thread.__init__(self, name="Logger", daemon=True)
         self.imu_queue = imu_queue
         self.gnss_queue = gnss_queue
@@ -63,6 +130,10 @@ class Logger(Thread):
         self.control = control
         self.gnss_writer = gnss_writer
         self.lc_stream = lc_stream
+        self.gnss_mask_policy = (
+            gnss_mask_policy
+            if getattr(gnss_mask_policy, "enabled", False) else None)
+        self._mask_run = _GnssMaskRun("LC", self.gnss_mask_policy)
         self.imu_eof = False
         # LC 专用 IMU 缓冲：暂存 IMU，按 GNSS 节奏喂入 LcStream
         # 离线模式下 IMU 传感器可能远超 GNSS 解算速度，必须节流到 harvest 窗口
@@ -75,6 +146,8 @@ class Logger(Thread):
             self.gnss_writer.open()
         if self.lc_stream is not None:
             self.lc_stream.open()
+        prefetched_gnss = None
+        have_prefetched_gnss = False
         try:
             while self.control.is_running():
                 # 1. 搬运可用 IMU 到 aligner + LC 缓冲
@@ -84,35 +157,73 @@ class Logger(Thread):
                         self._lc_imu_buffer.append(imu)
 
                 # 2. 取一个 GNSS 历元（阻塞，超时 0.1s）
-                try:
-                    gnss = self.gnss_queue.get(timeout=0.1)
-                except Empty:
-                    # 无 GNSS，IMU 已入缓冲，等 GNSS 到来后再按时间顺序喂入
-                    continue
+                if have_prefetched_gnss:
+                    gnss = prefetched_gnss
+                    prefetched_gnss = None
+                    have_prefetched_gnss = False
+                else:
+                    try:
+                        gnss = self.gnss_queue.get(timeout=0.1)
+                    except Empty:
+                        # 无 GNSS，IMU 已入缓冲，等 GNSS 到来后再按时间顺序喂入
+                        continue
 
                 # 3. EOF sentinel
                 if gnss is None:
-                    remaining = self._drain_imu_queue()
-                    if self.lc_stream is not None:
-                        for imu in remaining:
-                            self._lc_imu_buffer.append(imu)
+                    if self.gnss_mask_policy is not None:
+                        if self.lc_stream is not None:
+                            while self._lc_imu_buffer:
+                                self._feed_lc_imu(self._lc_imu_buffer.popleft())
+                        self._drain_imu_until_eof()
+                    else:
+                        remaining = self._drain_imu_queue()
+                        if self.lc_stream is not None:
+                            for imu in remaining:
+                                self._lc_imu_buffer.append(imu)
+                    if self.gnss_mask_policy is None and self.lc_stream is not None:
                         # 喂入所有剩余 IMU
                         while self._lc_imu_buffer:
-                            self.lc_stream.feed_imu(
-                                self._lc_imu_buffer.popleft())
+                            self._feed_lc_imu(self._lc_imu_buffer.popleft())
+                    self._mask_run.finish()
                     break
 
-                # 4. 解包 SensorData
-                if isinstance(gnss, SensorData):
+                # 4. Unwrap a legacy payload or a masking scheduler event.
+                epoch_time = self._epoch_timestamp(gnss)
+                mask_event = gnss if isinstance(gnss, GnssEpochEvent) else None
+                self._mask_run.observe(mask_event)
+                if mask_event is not None:
+                    self._check_lc_runtime(mask_event.timestamp)
+                if isinstance(gnss, GnssEpochEvent):
+                    payload = gnss.payload
+                    gnss = payload.gnss_solution if payload is not None else None
+                elif isinstance(gnss, SensorData):
                     gnss = gnss.gnss_solution
 
                 # 5. 立即写纯 GNSS .pos
-                if self.gnss_writer is not None:
+                if self.gnss_writer is not None and gnss is not None:
                     self.gnss_writer.write(gnss)
 
+                if self.gnss_mask_policy is not None:
+                    try:
+                        prefetched_gnss = self.gnss_queue.get_nowait()
+                        have_prefetched_gnss = True
+                    except Empty:
+                        prefetched_gnss = None
+                        have_prefetched_gnss = False
+
                 # 6. 等待 IMU 覆盖 harvest 窗口
-                wait_imus = self._wait_for_imu(
-                    gnss.timestamp + self.aligner.harvest_window)
+                feed_cutoff = epoch_time + self.aligner.harvest_window
+                if self.gnss_mask_policy is not None:
+                    # Keep an endpoint IMU for the next GNSS event, even when
+                    # that event has not reached the bounded queue yet.
+                    feed_cutoff -= _GNSS_IMU_TIME_TOLERANCE_S
+                    if have_prefetched_gnss and prefetched_gnss is not None:
+                        feed_cutoff = min(
+                            feed_cutoff,
+                            self._epoch_timestamp(prefetched_gnss)
+                            - _GNSS_IMU_TIME_TOLERANCE_S,
+                        )
+                wait_imus = self._wait_for_imu(feed_cutoff)
                 if self.lc_stream is not None:
                     for imu in wait_imus:
                         self._lc_imu_buffer.append(imu)
@@ -123,27 +234,36 @@ class Logger(Thread):
                 #    同时间戳 GNSS 先于 IMU（与批处理排序一致）
                 #    GNSS 后的 IMU (t >= gnss.t) 触发 GVINS 插值+融合
                 if self.lc_stream is not None:
-                    feed_cutoff = gnss.timestamp + self.aligner.harvest_window
                     before = []
                     after = []
                     while self._lc_imu_buffer:
                         imu = self._lc_imu_buffer[0]
                         if imu.timestamp > feed_cutoff:
                             break
-                        if imu.timestamp < gnss.timestamp:
+                        if imu.timestamp < epoch_time - (
+                                _GNSS_IMU_TIME_TOLERANCE_S
+                                if self.gnss_mask_policy is not None else 0.0):
                             before.append(self._lc_imu_buffer.popleft())
                         else:
                             after.append(self._lc_imu_buffer.popleft())
                     for imu in before:
-                        self.lc_stream.feed_imu(imu)
-                    self.lc_stream.feed_gnss(gnss)
+                        self._feed_lc_imu(imu)
+                    if gnss is not None:
+                        self.lc_stream.feed_gnss(gnss)
                     for imu in after:
-                        self.lc_stream.feed_imu(imu)
+                        self._feed_lc_imu(imu)
 
                 # 8. harvest 对齐块 → 写 CSV
-                aligned = self.aligner.harvest(gnss)
-                if aligned is not None:
-                    self.writer.write(aligned)
+                if gnss is not None:
+                    aligned = self.aligner.harvest(gnss)
+                    if aligned is not None:
+                        self.writer.write(aligned)
+                elif self.gnss_mask_policy is not None:
+                    # Do not retain the outage's IMU samples until the next
+                    # real solution; they cannot belong to a later aligned block.
+                    while (self.aligner.imu_buffer and
+                           self.aligner.imu_buffer[0].timestamp < epoch_time):
+                        self.aligner.imu_buffer.popleft()
         finally:
             self.writer.close()
             if self.gnss_writer is not None:
@@ -174,6 +294,47 @@ class Logger(Thread):
             self.aligner.push_imu(imu)
             new_imus.append(imu)
         return new_imus
+
+    @staticmethod
+    def _epoch_timestamp(item) -> float:
+        if isinstance(item, GnssEpochEvent):
+            return item.timestamp
+        if isinstance(item, SensorData):
+            item = item.gnss_solution
+        return float(item.timestamp)
+
+    def _remember_imu(self, item) -> ImuMeasurement | None:
+        if item is None:
+            self.imu_eof = True
+            return None
+        if isinstance(item, SensorData):
+            item = item.imu
+        return item
+
+    def _drain_imu_until_eof(self) -> None:
+        """For enabled masks, wait for the IMU producer's tail without blocking on failure."""
+        while self.control.is_running() and not self.imu_eof:
+            try:
+                item = self.imu_queue.get(timeout=0.1)
+            except Empty:
+                continue
+            imu = self._remember_imu(item)
+            if imu is not None and self.lc_stream is not None:
+                self._feed_lc_imu(imu)
+
+    def _check_lc_runtime(self, timestamp: float) -> None:
+        if self.gnss_mask_policy is None or self.lc_stream is None:
+            return
+        self._mask_run.check_runtime(
+            timestamp,
+            getattr(self.lc_stream, "last_gnss_update_time", None),
+        )
+
+    def _feed_lc_imu(self, imu: ImuMeasurement) -> None:
+        self._check_lc_runtime(imu.timestamp)
+        self.lc_stream.feed_imu(imu)
+        self._mask_run.observe_success(
+            getattr(self.lc_stream, "last_gnss_update_time", None))
 
     def _drain_imu_queue(self):
         """非阻塞搬运 imu_queue 到 aligner 缓冲。
@@ -224,13 +385,18 @@ class TcLogger(Thread):
 
     def __init__(self, imu_queue: Queue, gnss_queue: Queue,
                  tc_stream, control: ThreadControl,
-                 harvest_window: float = 1.0):
+                 harvest_window: float = 1.0, gnss_mask_policy=None):
         Thread.__init__(self, name="TcLogger", daemon=True)
         self.imu_queue = imu_queue
         self.gnss_queue = gnss_queue
         self.tc_stream = tc_stream
         self.control = control
         self.harvest_window = float(harvest_window)
+        self.gnss_mask_policy = (
+            gnss_mask_policy
+            if getattr(gnss_mask_policy, "enabled", False) else None)
+        self._masking_enabled = self.gnss_mask_policy is not None
+        self._mask_run = _GnssMaskRun("TC", self.gnss_mask_policy)
         self.imu_eof = False
         # TC 专用 IMU 缓冲：暂存 IMU，按 GNSS 节奏喂入 TcStream
         # 离线模式下 IMU 传感器可能远超 GNSS 解算速度，必须节流到 harvest 窗口
@@ -283,21 +449,37 @@ class TcLogger(Thread):
 
                 # 3. EOF sentinel
                 if gnss is None:
-                    remaining = self._drain_imu_queue()
-                    for imu in remaining:
-                        self._tc_imu_buffer.append(imu)
-                    # 喂入所有剩余 IMU
-                    while self._tc_imu_buffer:
-                        self.tc_stream.feed_imu(
-                            self._tc_imu_buffer.popleft())
+                    if self._masking_enabled:
+                        while self._tc_imu_buffer:
+                            self._feed_tc_imu(self._tc_imu_buffer.popleft())
+                        self._drain_imu_until_eof()
+                    else:
+                        remaining = self._drain_imu_queue()
+                        for imu in remaining:
+                            self._tc_imu_buffer.append(imu)
+                    # Legacy mode retains the previous EOF drain behavior.
+                    if not self._masking_enabled:
+                        while self._tc_imu_buffer:
+                            self._feed_tc_imu(self._tc_imu_buffer.popleft())
+                    self._mask_run.finish()
                     break
 
-                # 4. 解包 SensorData → (obsr, obsb, nav)
-                if isinstance(gnss, SensorData):
-                    obsr, obsb, nav = gnss.gnss_raw
+                # 4. Unwrap a legacy raw payload or a time-only mask event.
+                if isinstance(gnss, GnssEpochEvent):
+                    self._masking_enabled = True
+                    t_gnss = gnss.timestamp
+                    self._mask_run.observe(gnss)
+                    self._check_tc_runtime(t_gnss)
+                    if gnss.payload is None:
+                        obsr = obsb = nav = None
+                    else:
+                        obsr, obsb, nav = gnss.payload.gnss_raw
                 else:
-                    obsr, obsb, nav = gnss
-                t_gnss = float(obsr.t.time + obsr.t.sec)
+                    if isinstance(gnss, SensorData):
+                        obsr, obsb, nav = gnss.gnss_raw
+                    else:
+                        obsr, obsb, nav = gnss
+                    t_gnss = float(obsr.t.time + obsr.t.sec)
 
                 # Keep one GNSS epoch in hand when the producer has already
                 # queued it.  A full one-second harvest window otherwise lets
@@ -309,14 +491,14 @@ class TcLogger(Thread):
                 except Empty:
                     prefetched_gnss = None
                     have_prefetched_gnss = False
+                if isinstance(prefetched_gnss, GnssEpochEvent):
+                    self._masking_enabled = True
 
                 feed_cutoff = t_gnss + self.harvest_window
+                if self._masking_enabled:
+                    feed_cutoff -= _GNSS_IMU_TIME_TOLERANCE_S
                 if have_prefetched_gnss and prefetched_gnss is not None:
-                    if isinstance(prefetched_gnss, SensorData):
-                        next_obsr = prefetched_gnss.gnss_raw[0]
-                    else:
-                        next_obsr = prefetched_gnss[0]
-                    next_t = float(next_obsr.t.time + next_obsr.t.sec)
+                    next_t = self._epoch_timestamp(prefetched_gnss)
                     if next_t > t_gnss:
                         feed_cutoff = min(
                             feed_cutoff,
@@ -336,10 +518,11 @@ class TcLogger(Thread):
                 before, after = self._partition_imu_window(
                     t_gnss, feed_cutoff=feed_cutoff)
                 for imu in before:
-                    self.tc_stream.feed_imu(imu)
-                self.tc_stream.feed_gnss_raw(obsr, obsb, nav)
+                    self._feed_tc_imu(imu)
+                if obsr is not None:
+                    self.tc_stream.feed_gnss_raw(obsr, obsb, nav)
                 for imu in after:
-                    self.tc_stream.feed_imu(imu)
+                    self._feed_tc_imu(imu)
         finally:
             self.tc_stream.finalize()
             self.tc_stream.close()
@@ -354,6 +537,8 @@ class TcLogger(Thread):
             if self._tc_imu_buffer and \
                     self._tc_imu_buffer[-1].timestamp >= gnss_timestamp:
                 return new_imus
+            if new_imus and new_imus[-1].timestamp >= gnss_timestamp:
+                return new_imus
             try:
                 imu = self.imu_queue.get(timeout=0.1)
             except Empty:
@@ -365,6 +550,46 @@ class TcLogger(Thread):
                 imu = imu.imu
             new_imus.append(imu)
         return new_imus
+
+    @staticmethod
+    def _epoch_timestamp(item) -> float:
+        if isinstance(item, GnssEpochEvent):
+            return item.timestamp
+        if isinstance(item, SensorData):
+            obsr = item.gnss_raw[0]
+        else:
+            obsr = item[0]
+        return float(obsr.t.time + obsr.t.sec)
+
+    def _drain_imu_until_eof(self) -> None:
+        """Drain the final IMU tail on normal end and stop promptly on failure."""
+        while self.control.is_running() and not self.imu_eof:
+            try:
+                item = self.imu_queue.get(timeout=0.1)
+            except Empty:
+                continue
+            if item is None:
+                self.imu_eof = True
+                break
+            if isinstance(item, SensorData):
+                item = item.imu
+            self._feed_tc_imu(item)
+
+    def _check_tc_runtime(self, timestamp: float) -> None:
+        if self.gnss_mask_policy is None:
+            return
+        self._mask_run.check_runtime(
+            timestamp,
+            getattr(self.tc_stream, "last_gnss_update_time", None),
+        )
+
+    def _feed_tc_imu(self, imu: ImuMeasurement) -> None:
+        if (self.gnss_mask_policy is not None
+                and self._mask_run.awaiting_recovery):
+            self._check_tc_runtime(imu.timestamp)
+        self.tc_stream.feed_imu(imu)
+        self._mask_run.observe_success(
+            getattr(self.tc_stream, "last_gnss_update_time", None))
 
     def _drain_imu_queue(self):
         """非阻塞搬运 imu_queue 到 TC 缓冲。

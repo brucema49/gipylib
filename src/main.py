@@ -172,6 +172,10 @@ def _assemble_pipeline(config, control, imu_queue, gnss_queue):
     """
     gnss_source = config["gnss"]["gnss_source"]
     ins_enabled = config["ins"]["enabled"]
+    from src.stream.gnss_time_mask import GnssMaskPolicy
+    gnss_mask_policy = GnssMaskPolicy.from_config(config)
+    if not gnss_mask_policy.enabled:
+        gnss_mask_policy = None
     pos_fmt, time_fmt = _get_output_formats(config)
 
     if gnss_source == "external":
@@ -248,7 +252,8 @@ def _assemble_pipeline(config, control, imu_queue, gnss_queue):
         lc_stream = LcStream(config, lc_writer, stat_writer=stat_writer)
         aligner = Aligner(imu_dt=1.0 / config["ins"]["data_rate"])
         logger = Logger(imu_queue, gnss_queue, writer, aligner, control,
-                        gnss_writer=gnss_writer, lc_stream=lc_stream)
+                        gnss_writer=gnss_writer, lc_stream=lc_stream,
+                        gnss_mask_policy=gnss_mask_policy)
         return sensors, logger
 
     if gnss_source == "internal" and ins_enabled == "tc":
@@ -290,7 +295,8 @@ def _assemble_pipeline(config, control, imu_queue, gnss_queue):
         # harvest_window 与 LC 一致 (1.0s), 保证 IMU 覆盖 GNSS 历元窗口
         harvest_window = 1.0
         logger = TcLogger(imu_queue, gnss_queue, tc_stream, control,
-                          harvest_window=harvest_window)
+                          harvest_window=harvest_window,
+                          gnss_mask_policy=gnss_mask_policy)
         return sensors, logger
 
     raise NotImplementedError(

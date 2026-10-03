@@ -155,12 +155,18 @@ class TcStream:
         self._init_imu: List[ImuMeasurement] = []
         self._init_obs: list = []   # [(obsr, obsb, nav, t_gnss), ...]
         self._initialized = False
+        self._last_gnss_update_time: float | None = None
         self._output_count = 0
         self._last_init_gnss_t: float = -1.0  # 避免重复触发 _try_init
 
     @property
     def initialized(self) -> bool:
         return self._initialized
+
+    @property
+    def last_gnss_update_time(self) -> float | None:
+        """Time of the last successful TC initialization or GNSS update."""
+        return self._last_gnss_update_time
 
     def open(self) -> None:
         self.writer.open()
@@ -223,6 +229,9 @@ class TcStream:
                     self._try_init()
             return
         self._integ.add_imu(imu)
+        latest = getattr(self._integ, "last_gnss_update_time", None)
+        if latest is not None:
+            self._last_gnss_update_time = float(latest)
 
     def feed_gnss_raw(self, obsr, obsb, nav) -> None:
         """喂入原始 GNSS 观测。初始化前缓冲并输出纯GNSS解, 初始化后委托 TcIntegration。"""
@@ -241,6 +250,7 @@ class TcStream:
 
     def _try_init(self) -> None:
         """委托 TcIntegration._try_init 完成初始化。"""
+        init_gnss_time = self._init_obs[-1][3] if self._init_obs else None
         # 只传递最新 GNSS 历元附近的 IMU 数据 (避免 O(n) 拷贝全部缓冲)
         # _try_init 内部用 t_gnss ± 2s 窗口过滤, 这里预剪枝到 ±5s 减少拷贝量
         if self._init_obs:
@@ -255,6 +265,9 @@ class TcStream:
 
         if self._integ.initialized:
             self._initialized = True
+            latest = getattr(self._integ, "last_gnss_update_time", None)
+            self._last_gnss_update_time = float(
+                latest if latest is not None else init_gnss_time)
             logger.info(
                 f"TcStream 初始化成功: mode={self._tc_mode}, "
                 f"pos={self._integ.state.pos_e}")

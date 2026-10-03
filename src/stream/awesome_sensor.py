@@ -158,6 +158,14 @@ class AwesomeGnssSensor(StreamerBase):
 
     def __init__(self, file_path: str, output_queue: Queue,
                  control: ThreadControl, week: int = 0,
-                 start_sow: float | None = None, end_sow: float | None = None):
+                 start_sow: float | None = None, end_sow: float | None = None,
+                 mask_policy=None):
         super().__init__(file_path, AwesomeGnssFormator(week, start_sow, end_sow), output_queue,
                          control, "awesome_gnss")
+        self.mask_policy = mask_policy if getattr(mask_policy, "enabled", False) else None
+
+    def _process_data(self, data):
+        if self.mask_policy is None or data.gnss_solution is None:
+            return data
+        timestamp = data.gnss_solution.timestamp
+        return self.mask_policy.make_event(timestamp, lambda: data)

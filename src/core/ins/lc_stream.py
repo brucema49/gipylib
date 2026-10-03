@@ -58,6 +58,7 @@ class LcStream:
         self._si: Optional[StateIndex] = None
         self._last_gnss_ns = 0
         self._last_q = 5  # 最近 GNSS quality (初值 5=SPP, feed_gnss 时更新)
+        self._last_gnss_update_time: float | None = None
         self._output_count = 0
 
         # KF-GINS 对齐诊断输出。默认关闭；配置路径后在指定 SOW 窗口写一条
@@ -87,6 +88,11 @@ class LcStream:
             self.stat_writer.close()
         self.writer.close()
 
+    @property
+    def last_gnss_update_time(self) -> float | None:
+        """Time of the last successful GNSS initialization or EKF update."""
+        return self._last_gnss_update_time
+
     @staticmethod
     def _select_init_mode(config: dict) -> InitMode:
         ins_cfg = config.get("ins", {})
@@ -111,6 +117,8 @@ class LcStream:
             self._latest_imu = imu
             return
         self._integ.add_imu(imu)
+        if self._integ.last_gnss_update_time is not None:
+            self._last_gnss_update_time = self._integ.last_gnss_update_time
         self._write_state(self._integ.last_qins)
 
     def feed_gnss(self, gnss: GnssSolution) -> None:
@@ -179,6 +187,7 @@ class LcStream:
         )
         self._si = StateIndex.from_config(self.config)
         self._initialized = True
+        self._last_gnss_update_time = float(gnss.timestamp)
         # 初始化用 GNSS 的 quality / num_sv 作为后续 per-IMU 输出的最近 GNSS 元数据
         self._last_q = gnss.quality
         self._last_gnss_ns = gnss.num_sv

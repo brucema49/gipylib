@@ -37,6 +37,7 @@ SOLQ_FIX = 1
 SOLQ_FLOAT = 2
 SOLQ_DGPS = 4
 SOLQ_SINGLE = 5
+trace_level = 0  # Quiet until the processing entry point enables tracing.
 
 MAX_VAR_EPH = 300**2 # max variance eph to reject satellite
 
@@ -497,6 +498,9 @@ def satexclude(sat, var, svh, nav):
     * return : status (1:excluded,0:not excluded)
     *-----------------------------------------------------------------"""
     
+    systems = getattr(nav, "gnss_t", None)
+    if systems is not None and sat2prn(sat)[0] not in systems:
+        return 1
     if sat in nav.excsats:
         return 1
     if svh:

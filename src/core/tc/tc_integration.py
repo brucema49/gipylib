@@ -208,6 +208,7 @@ class TcIntegration:
         self._gnss_pos_cache: list = []  # [(t, pos_ecef, source_sow), ...]
         self._initialized = False
         self._last_gnss_t: float = 0.0
+        self.last_gnss_update_time: float | None = None
         self._last_q: int = 5       # 最近 GNSS quality (初值 5=SPP)
         self._last_ns: int = 0      # 最近 num_sv
         self._writer = None
@@ -1664,6 +1665,7 @@ class TcIntegration:
         self._last_q = quality
         self._last_ns = ns
         self._last_gnss_t = init_state.timestamp
+        self.last_gnss_update_time = float(t_gnss)
 
         if self._initialization_input_trace_sink is not None:
             self._emit_initialization_input_trace(
@@ -1829,6 +1831,7 @@ class TcIntegration:
                          f"obsr sats={len(obsr.sat)}, obsb sats={len(obsb.sat) if obsb is not None else 0}")
             if (self._spp_fallback_enabled
                     and self._spp_fallback_update(obsr, obsb, nav, t_gnss)):
+                self.last_gnss_update_time = float(t_gnss)
                 self._emit_final_measurement_trace(
                     trace_builder, status="rejected_gate", accepted=False,
                 )
@@ -1860,6 +1863,7 @@ class TcIntegration:
                          f"obsr={len(obsr.sat)}, obsb={len(obsb.sat) if obsb is not None else 0}")
             if (self._spp_fallback_enabled
                     and self._spp_fallback_update(obsr, obsb, nav, t_gnss)):
+                self.last_gnss_update_time = float(t_gnss)
                 self._emit_final_measurement_trace(
                     trace_builder, status="rejected_gate", accepted=False,
                 )
@@ -2112,6 +2116,7 @@ class TcIntegration:
                 return
 
         self._last_meas_pos = self._est.state.pos_e.copy()
+        self.last_gnss_update_time = float(t_gnss)
         self._maybe_align_yaw(t_gnss)
         self._emit_final_measurement_trace(
             trace_builder, status="accepted", accepted=True,

@@ -28,12 +28,14 @@ class TcGnssSensor(Thread):
     与 InternalGnssSensor 的区别：不调用 pntpos/relpos，直接输出原始观测。
     """
 
-    def __init__(self, config: dict, output_queue: Queue, control: ThreadControl):
+    def __init__(self, config: dict, output_queue: Queue, control: ThreadControl,
+                 mask_policy=None):
         Thread.__init__(self, name="TcGnssSensor", daemon=True)
         self.config = config
         self.gnss_cfg = config["gnss"]
         self.output_queue = output_queue
         self.control = control
+        self.mask_policy = mask_policy if getattr(mask_policy, "enabled", False) else None
         self._temp_files = []
         # 显式 raw_band_priority 仍被接受（高级出口）；未配置时为 None，
         # 由 _run_impl 内的 resolve_stream_plan 按 RINEX 头自动规划。
@@ -142,11 +144,23 @@ class TcGnssSensor(Thread):
                         best_dt = d
                         best_j = j
                 obsb = base.obslist[best_j] if best_j >= 0 else None
-                self.control.put(self.output_queue,
-                    SensorData(tag="gnss_raw", gnss_raw=(obsr, obsb, nav)))
+                if not self._queue_epoch(obsr, obsb, nav):
+                    break
         else:
             for obsr in rov.obslist:
                 if not self.control.is_running():
                     break
-                self.control.put(self.output_queue,
-                    SensorData(tag="gnss_raw", gnss_raw=(obsr, None, nav)))
+                if not self._queue_epoch(obsr, None, nav):
+                    break
+
+    def _queue_epoch(self, obsr, obsb, nav) -> bool:
+        """Queue raw measurements, or a time-only event inside a mask window."""
+        timestamp = float(obsr.t.time + obsr.t.sec)
+        if self.mask_policy is None:
+            item = SensorData(tag="gnss_raw", gnss_raw=(obsr, obsb, nav))
+        else:
+            item = self.mask_policy.make_event(
+                timestamp,
+                lambda: SensorData(tag="gnss_raw", gnss_raw=(obsr, obsb, nav)),
+            )
+        return self.control.put(self.output_queue, item)

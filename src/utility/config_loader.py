@@ -1,8 +1,14 @@
 """YAML 配置加载与校验。"""
+import logging
 from pathlib import Path
 
 import numpy as np
 import yaml
+
+from src.stream.gnss_time_mask import (
+    GnssMaskPolicy,
+    default_observation_mask,
+)
 
 
 REQUIRED_DATA_RATE = 100  # external/INS 模式仅支持 100Hz
@@ -509,5 +515,14 @@ def load_config(path) -> dict:
                     f"ins.imu_data_path is required when gnss_source='internal' "
                     f"and ins.enabled='{ins_enabled}'"
                 )
+
+    gnss_cfg = cfg["gnss"]
+    gnss_cfg.setdefault("observation_mask", default_observation_mask())
+    GnssMaskPolicy.from_config(cfg)
+    mask_cfg = gnss_cfg["observation_mask"]
+    if ins_enabled == "off" and isinstance(mask_cfg, dict) \
+            and mask_cfg.get("enabled") is True:
+        logging.getLogger(__name__).warning(
+            "GNSS 时间屏蔽仅用于组合导航，当前配置已忽略")
 
     return cfg

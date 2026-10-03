@@ -192,6 +192,33 @@ rb_format: "llh"
 rb: [34.052235, -118.243683, 100.0]
 ```
 
+### 2.10 GNSS 时间段屏蔽
+
+`gnss.observation_mask` 可在松组合或紧组合导航中模拟 GNSS 中断。屏蔽整历元的全部星座和信号；屏蔽时仍按历元时间推进 IMU 调度。
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `enabled` | bool | `false` | 是否启用时间段屏蔽；默认关闭 |
+| `max_gap_s` | float | `30.0` | 允许的最大 GNSS 中断时长 [s]；必须为有限正数 |
+| `intervals[].week` | int | `0` | 非负 GPS 周号；必须显式指定，避免不同周重复的 SOW 被混淆 |
+| `intervals[].start_sow` | float | `0.0` | 起始 GPS 周内秒 [s] |
+| `intervals[].end_sow` | float | `0.0` | 结束 GPS 周内秒 [s] |
+
+区间使用半开范围 `[start, end)`：起点屏蔽，终点恢复。有效区间须满足 `0 <= start_sow < end_sow <= 604800`。跨周中断写成两个不同 GPS 周的区间；程序会按绝对 GPST 时间合并相接或重叠区间，并同时检查区间名义时长和源数据中的真实 GNSS 更新间隔。配置缺失或 `enabled: false` 时，全零占位区间不会生效。
+
+```yaml
+gnss:
+  observation_mask:
+    enabled: true
+    max_gap_s: 30.0
+    intervals:
+      - week: 2381
+        start_sow: 374000.0
+        end_sow: 374010.0
+```
+
+该功能仅支持 `ins.enabled: lc` 或 `tc`。普通 `gnss_source: external` 与内部 LC 的反向/组合批处理不支持屏蔽，配置后会在启动时报错。纯 GNSS (`ins.enabled: off`) 会告警并忽略屏蔽参数。TC 的保护上限取 `min(max_gap_s, tc.degrade.reboot_threshold)`；LC 使用 `max_gap_s`。启动校验要求每个窗口与源 GNSS 历元相交，且窗口前后都有历元；运行中若导航流尚未初始化，或距离最近一次成功 GNSS 初始化/更新超过有效上限，程序会失败退出。屏蔽不修改原始观测或 IMU 样本，也不启用滤波器降级或自动重启。
+
 ---
 
 ## 3. INS 配置 (ins / ins_tc / ins_lc)

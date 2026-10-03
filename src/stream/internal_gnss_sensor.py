@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 from queue import Queue
 from threading import Thread
+from typing import Callable
 
 from src.core.thread_control import ThreadControl
 from src.core.data_types import SensorData
@@ -27,12 +28,14 @@ class InternalGnssSensor(Thread):
     逐历元解算并推入 gnss_queue。
     """
 
-    def __init__(self, config: dict, output_queue: Queue, control: ThreadControl):
+    def __init__(self, config: dict, output_queue: Queue, control: ThreadControl,
+                 mask_policy=None):
         Thread.__init__(self, name="InternalGnssSensor", daemon=True)
         self.config = config
         self.gnss_cfg = config["gnss"]
         self.output_queue = output_queue
         self.control = control
+        self.mask_policy = mask_policy if getattr(mask_policy, "enabled", False) else None
         self._temp_files = []  # 临时改写文件，待清理
         # 显式 raw_band_priority 仍被接受（高级出口）；未配置时为 None，
         # 由 _run_impl 内的 resolve_stream_plan 按 RINEX 头自动规划。
@@ -151,9 +154,9 @@ class InternalGnssSensor(Thread):
         for obsr in rov.obslist:
             if not self.control.is_running():
                 break
-            sol = processor.process_epoch(obsr)
-            if sol is not None:
-                self.control.put(self.output_queue, SensorData(tag="gnss_solution", gnss_solution=sol))
+            if not self._emit_solution_epoch(
+                    obsr, lambda: processor.process_epoch(obsr)):
+                break
 
     def _run_rtk_loop(self, processor, rov, base, nav, rn):
         """RTK 模式: 用 first_obs/next_obs 做时间同步。"""
@@ -164,10 +167,27 @@ class InternalGnssSensor(Thread):
                 break
             if obsr == []:
                 break
-            sol = processor.process_epoch(obsr, obsb)
-            if sol is not None:
-                self.control.put(self.output_queue, SensorData(tag="gnss_solution", gnss_solution=sol))
+            if not self._emit_solution_epoch(
+                    obsr, lambda: processor.process_epoch(obsr, obsb)):
+                break
             obsr, obsb = rn.next_obs(nav, rov, base, dir)
+
+    def _emit_solution_epoch(self, obsr, solve: Callable):
+        """Queue a solution or scheduler event, running positioning lazily."""
+        timestamp = float(obsr.t.time + obsr.t.sec)
+
+        def payload():
+            solution = solve()
+            if solution is None:
+                return None
+            return SensorData(tag="gnss_solution", gnss_solution=solution)
+
+        if self.mask_policy is not None:
+            event = self.mask_policy.make_event(timestamp, payload)
+            return self.control.put(self.output_queue, event)
+
+        data = payload()
+        return True if data is None else self.control.put(self.output_queue, data)
 
     def _run_rtk_batch(self, nav, rov, base, filtertype):
         """RTK 批处理模式: combined/backward 滤波。

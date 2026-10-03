@@ -82,6 +82,8 @@ class LcIntegration:
         # add_imu 开始时置 2, _apply_gnss_update / _apply_constraints 触发后置 3,
         # 末尾 time_update(imu) 不重置 (保留本历元量测更新标记)
         self.last_qins: int = 2
+        # Updated only when an EKF GNSS measurement actually reaches Joseph.
+        self.last_gnss_update_time: float | None = None
         # NHC warmup: 动态初始化后需等待首次 GNSS 量测更新修正 yaw, 再启用 NHC
         # (与 TcIntegration._nhc_warmup 一致, 默认 1 = 至少 1 次 GNSS 更新后启用)
         self._meas_count: int = 0
@@ -349,6 +351,7 @@ class LcIntegration:
           vel = (pos_cur - pos_prev) / dt
         位置差分速度噪声: sqrt(2) * pos_sigma / dt, 不小于 pos_diff_vel_std。
         """
+        previous_update = getattr(self.est, "last_meas_update_diag", None)
         self.est.meas_update_pos(gnss)
 
         # 速度量测更新: 优先使用 GNSS 速度, 但 RTK 的 vel_sd 可能极大 (20+ m/s)
@@ -390,6 +393,8 @@ class LcIntegration:
             self.est.meas_update_vel(gnss_with_vel)
 
         self.est.feedback()
+        if getattr(self.est, "last_meas_update_diag", None) is not previous_update:
+            self.last_gnss_update_time = float(gnss.timestamp)
         self.last_qins = 3  # LC 量测更新完成
         self._meas_count += 1  # NHC warmup: 计数 GNSS 量测更新
 

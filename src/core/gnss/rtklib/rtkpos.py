@@ -368,7 +368,7 @@ def ddres(nav, x, P, yr, er, yu, eu, sat, el, dt, obsr, save_res=False,
                 #  double-differenced measurements from 2 receivers and 2 sats in meters 
                 v[nv] = (yu[i,f] - yr[i,f]) - (yu[j,f] - yr[j,f])
                 # partial derivatives by rover position, combine unit vectors from two sats
-                H[0:3, nv] = -eu[i,:] + er[j,:]
+                H[0:3, nv] = -eu[i,:] + eu[j,:]
                 
                 jj = IB(sat[j], frq, nav.na)
                 if not code:  # carrier phase

@@ -95,6 +95,13 @@ def validate_input_files(config):
     validate_gnss_files(config)
     gnss = config["gnss"]
     ins = config["ins"]
+    from src.core.data_types import GnssEpochEvent, SensorData
+    from src.stream.gnss_time_mask import (
+        GnssMaskPolicy,
+        validate_gnss_mask,
+    )
+    mask_policy = GnssMaskPolicy.from_config(config)
+    external_gnss_times = []
     paths = []
     if gnss["gnss_source"] != "internal":
         paths.append(gnss["external_sol_path"])
@@ -120,7 +127,23 @@ def validate_input_files(config):
             for line in stream:
                 data = sensor.formator.decode(line)
                 if data is not None:
-                    sensor._process_data(data)
+                    data = sensor._process_data(data)
+                    if (mask_policy.enabled
+                            and gnss["gnss_source"] == "awesome_external"
+                            and getattr(sensor, "tag", "") == "awesome_gnss"):
+                        if isinstance(data, GnssEpochEvent):
+                            external_gnss_times.append(data.timestamp)
+                        elif (isinstance(data, SensorData)
+                              and data.gnss_solution is not None):
+                            external_gnss_times.append(
+                                data.gnss_solution.timestamp)
                     records += 1
         if records == 0:
             raise ValueError(f"{sensor.file_path}: no usable data records in the configured time range")
+
+    validate_gnss_mask(
+        config,
+        source_times=(external_gnss_times
+                      if gnss["gnss_source"] == "awesome_external"
+                      and mask_policy.enabled else None),
+    )
