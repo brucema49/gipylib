@@ -28,6 +28,11 @@ class SensorFactory:
             mask_policy = None
 
         imu_cfg = config.get("ins", {})
+        if gnss_source == "external" and int(imu_cfg.get("odometer_enable", 0)):
+            raise ValueError(
+                "ins.odometer_enable is unsupported with gnss_source='external': "
+                "the aligned-output pipeline has no navigation consumer; "
+                "use internal or awesome_external")
         imu_coord = imu_cfg.get("imu_coordinate_system", "FRD")
         imu_format = imu_cfg.get("imu_format", "gpst")
         week = int(config.get("gnss", {}).get("week", 0))
@@ -97,7 +102,7 @@ class SensorFactory:
             sensors.append(OdometerSensor(
                 odometer_path,
                 # 输入校验路径会以空队列构造传感器 (只做逐行可解析性检查)
-                odometer_queue if odometer_queue is not None else Queue(),
+                odometer_queue if odometer_queue is not None else Queue(maxsize=200),
                 control,
                 week=int(imu_cfg.get("odometer_week", week)),
                 odometer_format=str(imu_cfg.get("odometer_format", "gpst")),

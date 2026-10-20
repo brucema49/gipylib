@@ -9,10 +9,14 @@
   6. LcIntegration 接线 (add_odometer → 下一个 IMU 历元生效)
   7. 配置校验 (开关/路径/格式)
   8. 真值 → 前向速度工具 (NED/ECEF、姿态旋转、重采样)
+  9. LC/TC 流式调度：背压、慢速读取、EOF 尾段、取消及不支持的输入路径
 """
 import importlib.util
 import math
 from pathlib import Path
+from queue import Queue
+from threading import Event, Thread
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -32,6 +36,9 @@ from src.core.motion.motion_manager import MotionConstraintManager
 from src.core.time_utils import gpst_to_unix
 from src.stream.formators import OdometerFormator
 from src.utility.config_loader import _validate_odometer
+from src.core.thread_control import ThreadControl
+from src.log.aligner import Aligner
+from src.log.logger import Logger, TcLogger
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _POS_E = np.array([-2.408694e6, 4.698106e6, 3.566698e6])  # 任意有效 ECEF
@@ -366,7 +373,7 @@ def test_factory_adds_odometer_sensor_when_enabled():
     from src.stream.factory import SensorFactory
 
     config = {
-        "gnss": {"gnss_source": "external", "external_sol_path": "sol.pos"},
+        "gnss": {"gnss_source": "internal", "positioning_mode": "spp"},
         "ins": {
             "enabled": "lc",
             "imu_data_path": "imu.csv",
@@ -378,11 +385,248 @@ def test_factory_adds_odometer_sensor_when_enabled():
     }
     sensors = SensorFactory.create_sensors(
         config, Queue(), Queue(), ThreadControl(), odometer_queue=Queue())
-    tags = [sensor.tag for sensor in sensors]
+    tags = [getattr(sensor, "tag", sensor.name) for sensor in sensors]
 
     assert "odometer" in tags
     odometer = sensors[tags.index("odometer")]
     assert odometer.file_path == "odo.csv"
+
+
+class OdometerReplayStream:
+    """Observe what the real logger and constraint queue deliver at each IMU."""
+
+    last_gnss_update_time = None
+
+    def __init__(self):
+        self.motion = MotionConstraintManager({"ins": {"odometer_enable": 1}})
+        self.samples = []
+
+    def open(self):
+        pass
+
+    def close(self):
+        pass
+
+    def finalize(self):
+        pass
+
+    def feed_odometer(self, measurement):
+        self.motion.push_odometer(measurement)
+
+    def feed_imu(self, imu):
+        measurement = self.motion._pop_odometer(imu.timestamp)
+        self.samples.append((imu.timestamp,
+                             None if measurement is None else measurement.timestamp))
+
+
+def make_replay_logger(kind, queue):
+    control = ThreadControl()
+    stream = OdometerReplayStream()
+    if kind == "lc":
+        writer = SimpleNamespace(open=lambda: None, close=lambda: None)
+        log = Logger(Queue(), Queue(), writer, Aligner(imu_dt=0.01), control,
+                     lc_stream=stream, odometer_queue=queue)
+        feed = log._feed_lc_imu
+    else:
+        log = TcLogger(Queue(), Queue(), stream, control, odometer_queue=queue)
+        feed = log._feed_tc_imu
+    return log, stream, control, feed
+
+
+@pytest.mark.parametrize("kind", ["lc", "tc"])
+def test_loggers_consume_more_than_500_due_records_before_imu(kind):
+    queue = Queue()
+    for i in range(700):
+        queue.put(make_odometer(i / 1000.0, 5.0))
+    queue.put(None)
+    log, stream, control, feed = make_replay_logger(kind, queue)
+    for timestamp in (0.25, 0.5, 0.699):
+        feed(make_imu(timestamp))
+    assert stream.samples == [(0.25, 0.25), (0.5, 0.5), (0.699, 0.699)]
+
+
+@pytest.mark.parametrize("kind", ["lc", "tc"])
+def test_loggers_wait_for_slow_odometer_and_keep_future_sample(kind):
+    queue = Queue(maxsize=2)
+    log, stream, control, feed = make_replay_logger(kind, queue)
+    completed = Event()
+
+    def consume():
+        feed(make_imu(1.0))
+        completed.set()
+
+    consumer = Thread(target=consume, daemon=True)
+    consumer.start()
+    try:
+        assert not completed.wait(0.1), "IMU advanced before its odometer coverage"
+        queue.put(make_odometer(0.5, 5.0), timeout=1)
+        queue.put(make_odometer(2.0, 5.0), timeout=1)
+        assert completed.wait(1)
+        assert stream.samples == [(1.0, 0.5)]
+        queue.put(None, timeout=1)
+        feed(make_imu(2.0))
+        feed(make_imu(3.0))
+        assert stream.samples == [(1.0, 0.5), (2.0, 2.0), (3.0, None)]
+    finally:
+        control.shutdown()
+        consumer.join(timeout=1)
+    assert not consumer.is_alive()
+
+
+@pytest.mark.parametrize("kind", ["lc", "tc"])
+def test_odometer_wait_stops_on_pipeline_cancellation(kind):
+    log, stream, control, feed = make_replay_logger(kind, Queue())
+    consumer = Thread(target=lambda: feed(make_imu(1.0)), daemon=True)
+    consumer.start()
+    control.shutdown()
+    consumer.join(timeout=1)
+    assert not consumer.is_alive()
+    assert stream.samples == []
+
+
+@pytest.mark.parametrize("kind", ["lc", "tc"])
+def test_gnss_eof_replays_long_imu_odometer_tail_without_queue_loss(kind, tmp_path):
+    from src.stream.odometer_sensor import OdometerSensor
+
+    path = tmp_path / "tail.csv"
+    path.write_text("".join(f"{i / 100.0:.2f},5.0\n" for i in range(3000)),
+                    encoding="utf-8")
+    queue = Queue(maxsize=200)
+    log, stream, control, feed = make_replay_logger(kind, queue)
+    sensor = OdometerSensor(str(path), queue, control, odometer_format="unix")
+    for i in range(3000):
+        log.imu_queue.put(make_imu(i / 100.0))
+    log.imu_queue.put(None)
+    log.gnss_queue.put(None)
+    sensor.start()
+    log.start()
+    try:
+        log.join(timeout=5)
+        assert not log.is_alive(), "EOF replay did not finish"
+        control.raise_if_failed()
+        assert len(stream.samples) == 3000
+        assert all(imu_time == odo_time for imu_time, odo_time in stream.samples)
+    finally:
+        control.shutdown()
+        sensor.join(timeout=1)
+        log.join(timeout=1)
+    assert not sensor.is_alive()
+
+
+@pytest.mark.parametrize("kind", ["lc", "tc"])
+def test_gnss_eof_waits_for_slow_imu_producer_with_odometer(kind):
+    queue = Queue()
+    queue.put(make_odometer(1.0, 5.0))
+    queue.put(None)
+    log, stream, control, feed = make_replay_logger(kind, queue)
+    log.gnss_queue.put(None)
+    log.start()
+    try:
+        log.join(timeout=0.1)
+        assert log.is_alive(), "GNSS EOF discarded the IMU producer's unfinished tail"
+        log.imu_queue.put(make_imu(1.0))
+        log.imu_queue.put(None)
+        log.join(timeout=1)
+        assert not log.is_alive()
+        assert stream.samples == [(1.0, 1.0)]
+    finally:
+        control.shutdown()
+        log.join(timeout=1)
+
+
+def test_logger_odometer_file_updates_real_lc_filter(tmp_path):
+    from src.stream.odometer_sensor import OdometerSensor
+    from src.core.ins.earth_param import (
+        EARTH_ROTATION_RATE, cal_Cn2e, ecef2llh, gravity_ecef_normal,
+    )
+
+    config = {"ins": {"odometer_enable": 1, "odometer_warmup": 0,
+                       "odometer_std": 0.2, "odometer_scale_std": 0.0}}
+    lat, lon, _ = ecef2llh(_POS_E)
+    rotation = cal_Cn2e(lat, lon)
+    estimator = make_estimator(make_state(vel_e=rotation[:, 0] * 5.0,
+                                           C_b_e=rotation))
+    accel = -rotation.T @ gravity_ecef_normal(_POS_E)
+    gyro = rotation.T @ np.array([0.0, 0.0, EARTH_ROTATION_RATE])
+    integration = LcIntegration(estimator, config)
+    path = tmp_path / "speeds.csv"
+    path.write_text("".join(f"{i / 100.0:.2f},4.0\n" for i in range(100)),
+                    encoding="utf-8")
+    queue = Queue(maxsize=2)
+    log, stream, control, feed = make_replay_logger("lc", queue)
+    log.lc_stream = SimpleNamespace(
+        open=lambda: None, close=lambda: None, finalize=lambda: None,
+        feed_imu=integration.add_imu, feed_odometer=integration.add_odometer)
+    sensor = OdometerSensor(str(path), queue, control, odometer_format="unix")
+    for i in range(100):
+        log.imu_queue.put(make_imu(i / 100.0, gyro=gyro, accel=accel))
+    log.imu_queue.put(None)
+    log.gnss_queue.put(None)
+    sensor.start()
+    log.start()
+    try:
+        log.join(timeout=5)
+        assert not log.is_alive()
+        control.raise_if_failed()
+        assert integration.motion.applied_counts["odometer"] == 99
+        forward_speed = (estimator.state.C_b_e.T @ estimator.state.vel_e)[0]
+        assert forward_speed == pytest.approx(4.0, abs=0.05)
+    finally:
+        control.shutdown()
+        sensor.join(timeout=1)
+        log.join(timeout=1)
+
+
+def test_external_pipeline_rejects_odometer_without_consumer(tmp_path):
+    from src.main import _assemble_pipeline
+
+    config = {
+        "gnss": {"gnss_source": "external", "external_sol_path": "sol.pos"},
+        "ins": {"enabled": "lc", "data_rate": 100, "imu_data_path": "imu.csv",
+                "odometer_enable": 1, "odometer_data_path": "odo.csv"},
+        "output": {"output_dir": str(tmp_path)},
+    }
+    with pytest.raises(ValueError, match="odometer.*external"):
+        _assemble_pipeline(config, ThreadControl(), Queue(), Queue())
+
+
+def test_config_rejects_external_odometer_before_input_read(tmp_path):
+    import yaml
+    from src.utility.config_loader import load_config
+
+    config = yaml.safe_load((_REPO_ROOT / "phone1515/rtdtc.yaml").read_text(encoding="utf-8"))
+    config["gnss"]["gnss_source"] = "external"
+    config["ins"].update(enabled="lc", odometer_enable=1,
+                         odometer_data_path="odo.csv")
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    with pytest.raises(ValueError, match="odometer.*external"):
+        load_config(str(path))
+
+
+def test_disabled_odometer_pipeline_does_not_wait_for_nonexistent_sensor(tmp_path):
+    import yaml
+    from src.main import _assemble_pipeline
+
+    config = yaml.safe_load((_REPO_ROOT / "phone1515/rtdtc.yaml").read_text(encoding="utf-8"))
+    config["output"]["output_dir"] = str(tmp_path)
+    config["ins"]["odometer_enable"] = 0
+    control = ThreadControl()
+    imus, gnss = Queue(), Queue()
+    sensors, log = _assemble_pipeline(config, control, imus, gnss)
+    stream = OdometerReplayStream()
+    log.tc_stream = stream
+    imus.put(make_imu(1.0))
+    imus.put(None)
+    gnss.put(None)
+    log.start()
+    try:
+        log.join(timeout=0.5)
+        assert not log.is_alive(), "disabled odometer waited for a nonexistent producer"
+        assert stream.samples == [(1.0, None)]
+    finally:
+        control.shutdown()
+        log.join(timeout=1)
 
 
 # ------------------------------------------------------ 6. 配置校验

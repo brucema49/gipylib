@@ -174,7 +174,8 @@ def _assemble_pipeline(config, control, imu_queue, gnss_queue):
         (sensors, logger) 元组
     """
     # 里程计与 IMU 解耦: 独立队列, 由 Logger/TcLogger 搬运到约束管理器
-    odometer_queue = Queue(maxsize=200)
+    odometer_enabled = bool(config.get("ins", {}).get("odometer_enable", 0))
+    odometer_queue = Queue(maxsize=200) if odometer_enabled else None
     gnss_source = config["gnss"]["gnss_source"]
     ins_enabled = config["ins"]["enabled"]
     from src.stream.gnss_time_mask import GnssMaskPolicy
@@ -184,8 +185,7 @@ def _assemble_pipeline(config, control, imu_queue, gnss_queue):
     pos_fmt, time_fmt = _get_output_formats(config)
 
     if gnss_source == "external":
-        # 路径 A: 现有块状对齐输出 (无 LC 流, 里程计不参与, 传 None 以免
-        # 生产的观测无人消费而阻塞)
+        # 路径 A: 块状对齐输出，无 LC 导航流；工厂拒绝开启里程计。
         sensors = SensorFactory.create_sensors(
             config, imu_queue, gnss_queue, control, odometer_queue=None)
         writer = AlignedWriter(output_dir=config["output"]["output_dir"])

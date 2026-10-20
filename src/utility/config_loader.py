@@ -546,6 +546,11 @@ def load_config(path) -> dict:
 
     # 里程计 (输入流 + 前向速度约束) 配置归一化与校验
     _validate_odometer(ins_cfg, ins_enabled)
+    if ins_cfg["odometer_enable"] and gnss_source == "external":
+        raise ValueError(
+            "ins.odometer_enable is unsupported with gnss_source='external': "
+            "the aligned-output pipeline has no navigation consumer; "
+            "use internal or awesome_external")
 
     # external/awesome_external 模式校验
     if gnss_source in ("external", "awesome_external"):
