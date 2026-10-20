@@ -54,6 +54,7 @@ tests/*
 !tests/test_error_ignav_plot.py
 !tests/test_error_rslt_plot.py
 !tests/test_rtkpos_rtd.py
+!tests/test_odometer.py
 !tests/tc/
 tests/tc/*
 !tests/tc/test_tc_multisystem_clock.py
