@@ -1,5 +1,6 @@
 """YAML 配置加载与校验。"""
 import logging
+import math
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +25,7 @@ SUPPORTED_TRACE_LEVELS = {0, 1, 2, 3}
 SUPPORTED_MEASUREMENT_TRACE_FORMATS = {"jsonl", "csv"}
 SUPPORTED_INIT_PROPAGATION_TRACE_FORMATS = {"jsonl", "csv"}
 SUPPORTED_INITIALIZATION_INPUT_TRACE_FORMATS = {"jsonl", "csv"}
+SUPPORTED_ODOMETER_FORMATS = {"gpst", "sow", "unix"}
 
 # --- 松紧组合差异参数 -------------------------------------------------------
 # ``ins`` 段保存松紧组合**共用**的参数 (usually); ``ins_tc`` / ``ins_lc`` 只写
@@ -234,6 +236,93 @@ def _validate_initialization_input_trace(tc_cfg: dict) -> None:
         raise ValueError(
             "tc.initialization_input_trace.filename must be a basename")
     trace_cfg["filename"] = filename
+
+
+def _validate_odometer(ins_cfg: dict, ins_enabled: str) -> None:
+    """归一化并校验里程计（输入流 + 前向速度约束）配置。
+
+    里程计是**松紧组合共用**约束（``ins`` 段），因此不受
+    ``INS_LC_ONLY_KEYS`` / ``INS_TC_ONLY_KEYS`` 限制。默认关闭
+    （``odometer_enable=0``），此时只校验格式与数值，不要求提供数据文件。
+    """
+    enabled = _parse_bool(
+        ins_cfg.get("odometer_enable", 0), "ins.odometer_enable")
+    ins_cfg["odometer_enable"] = int(enabled)
+
+    fmt = str(ins_cfg.get("odometer_format", "gpst")).strip().lower()
+    if fmt not in SUPPORTED_ODOMETER_FORMATS:
+        raise ValueError(
+            "ins.odometer_format must be one of "
+            f"{SUPPORTED_ODOMETER_FORMATS}, got '{fmt}'"
+        )
+    ins_cfg["odometer_format"] = fmt
+
+    numeric_defaults = {
+        "odometer_std": 0.2,            # m/s
+        "odometer_scale": 1.0,          # 无量纲
+        "odometer_scale_std": 0.02,     # 相对比例误差
+        "odometer_max_gyro": 30.0,      # deg/s
+        "odometer_max_innov": 5.0,      # m/s
+        "odometer_max_age_s": 2.0,      # s
+        "odometer_time_offset_s": 0.0,  # s
+    }
+    for key, default in numeric_defaults.items():
+        raw = ins_cfg.get(key, default)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"ins.{key} must be a number, got {raw!r}") from None
+        if not math.isfinite(value):
+            raise ValueError(f"ins.{key} must be finite, got {raw!r}")
+        ins_cfg[key] = value
+
+    if ins_cfg["odometer_std"] <= 0.0:
+        raise ValueError("ins.odometer_std must be positive")
+    if ins_cfg["odometer_scale"] <= 0.0:
+        raise ValueError("ins.odometer_scale must be positive")
+    if ins_cfg["odometer_scale_std"] < 0.0:
+        raise ValueError("ins.odometer_scale_std must be nonnegative")
+    if ins_cfg["odometer_max_gyro"] <= 0.0:
+        raise ValueError("ins.odometer_max_gyro must be positive")
+    if ins_cfg["odometer_max_innov"] <= 0.0:
+        raise ValueError("ins.odometer_max_innov must be positive")
+    if ins_cfg["odometer_max_age_s"] <= 0.0:
+        raise ValueError("ins.odometer_max_age_s must be positive")
+
+    for key, default, minimum in (("odometer_decimation", 1, 1),
+                                  ("odometer_warmup", 1, 0)):
+        raw = ins_cfg.get(key, default)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"ins.{key} must be an integer, got {raw!r}") from None
+        if value < minimum:
+            raise ValueError(f"ins.{key} must be >= {minimum}, got {value}")
+        ins_cfg[key] = value
+
+    if "odometer_week" in ins_cfg and ins_cfg["odometer_week"] is not None:
+        raw = ins_cfg["odometer_week"]
+        try:
+            week = int(raw)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"ins.odometer_week must be an integer, got {raw!r}") from None
+        if week < 0:
+            raise ValueError("ins.odometer_week must be nonnegative")
+        ins_cfg["odometer_week"] = week
+
+    if not enabled:
+        return
+    if ins_enabled not in ("lc", "tc"):
+        raise ValueError(
+            "ins.odometer_enable=1 requires ins.enabled='lc' or 'tc' "
+            f"(got '{ins_enabled}')"
+        )
+    if not str(ins_cfg.get("odometer_data_path", "") or "").strip():
+        raise ValueError(
+            "ins.odometer_data_path is required when ins.odometer_enable=1")
 
 
 def _merge_mode_specific_ins(cfg: dict, ins_enabled: str) -> None:
@@ -454,6 +543,9 @@ def load_config(path) -> dict:
     ins_cfg["imu_data_form"] = imu_data_form
     ins_cfg["rate_to_increment"] = bool(rate_to_increment)
     ins_cfg["imu_data_process_form"] = imu_data_process_form
+
+    # 里程计 (输入流 + 前向速度约束) 配置归一化与校验
+    _validate_odometer(ins_cfg, ins_enabled)
 
     # external/awesome_external 模式校验
     if gnss_source in ("external", "awesome_external"):

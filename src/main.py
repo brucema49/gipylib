@@ -167,9 +167,14 @@ def _parse_output_switches(config):
 def _assemble_pipeline(config, control, imu_queue, gnss_queue):
     """根据配置选择 sensors 与 logger。
 
+    里程计队列在本函数内创建：生产者（OdometerSensor）与消费者
+    （Logger/TcLogger）都在这里装配，外部不需要感知该队列。
+
     Returns:
         (sensors, logger) 元组
     """
+    # 里程计与 IMU 解耦: 独立队列, 由 Logger/TcLogger 搬运到约束管理器
+    odometer_queue = Queue(maxsize=200)
     gnss_source = config["gnss"]["gnss_source"]
     ins_enabled = config["ins"]["enabled"]
     from src.stream.gnss_time_mask import GnssMaskPolicy
@@ -179,8 +184,10 @@ def _assemble_pipeline(config, control, imu_queue, gnss_queue):
     pos_fmt, time_fmt = _get_output_formats(config)
 
     if gnss_source == "external":
-        # 路径 A: 现有块状对齐输出
-        sensors = SensorFactory.create_sensors(config, imu_queue, gnss_queue, control)
+        # 路径 A: 现有块状对齐输出 (无 LC 流, 里程计不参与, 传 None 以免
+        # 生产的观测无人消费而阻塞)
+        sensors = SensorFactory.create_sensors(
+            config, imu_queue, gnss_queue, control, odometer_queue=None)
         writer = AlignedWriter(output_dir=config["output"]["output_dir"])
         aligner = Aligner(imu_dt=1.0 / config["ins"]["data_rate"])
         logger = Logger(imu_queue, gnss_queue, writer, aligner, control)
@@ -214,7 +221,8 @@ def _assemble_pipeline(config, control, imu_queue, gnss_queue):
     if gnss_source in ("internal", "awesome_external") and ins_enabled == "lc":
         # 路径 C: 内部 GNSS 实时解算 + IMU 对齐输出 + 松组合 EKF
         # 输出三个文件：纯 GNSS .pos + 对齐 CSV + 松组合 .rslt (100Hz, ECEF+速度+姿态)
-        sensors = SensorFactory.create_sensors(config, imu_queue, gnss_queue, control)
+        sensors = SensorFactory.create_sensors(
+            config, imu_queue, gnss_queue, control, odometer_queue)
         filename = config["output"].get("aligned_filename", "aligned.csv")
         writer = AlignedWriter(
             output_dir=config["output"]["output_dir"],
@@ -253,14 +261,16 @@ def _assemble_pipeline(config, control, imu_queue, gnss_queue):
         aligner = Aligner(imu_dt=1.0 / config["ins"]["data_rate"])
         logger = Logger(imu_queue, gnss_queue, writer, aligner, control,
                         gnss_writer=gnss_writer, lc_stream=lc_stream,
-                        gnss_mask_policy=gnss_mask_policy)
+                        gnss_mask_policy=gnss_mask_policy,
+                        odometer_queue=odometer_queue)
         return sensors, logger
 
     if gnss_source == "internal" and ins_enabled == "tc":
         # 路径 D: 紧组合 GNSS/INS (TcGnssSensor 原始观测 + TcStream + RSLTWriter)
         # 输出一个文件：紧组合 .rslt (100Hz, ignav outins 风格 位置+ECEF速度+FRD姿态)
         # 不输出纯 GNSS .pos (TC 不做独立 GNSS 解算)
-        sensors = SensorFactory.create_sensors(config, imu_queue, gnss_queue, control)
+        sensors = SensorFactory.create_sensors(
+            config, imu_queue, gnss_queue, control, odometer_queue)
         # campus01 实验契约: output.nav_csv_filename 存在时改写 100 Hz 状态 CSV
         # (固定列 week,sow,x,y,z,vx,vy,vz,roll,pitch,yaw), 否则保持 .rslt。
         nav_csv_filename = str(config["output"].get("nav_csv_filename", ""))
@@ -296,7 +306,8 @@ def _assemble_pipeline(config, control, imu_queue, gnss_queue):
         harvest_window = 1.0
         logger = TcLogger(imu_queue, gnss_queue, tc_stream, control,
                           harvest_window=harvest_window,
-                          gnss_mask_policy=gnss_mask_policy)
+                          gnss_mask_policy=gnss_mask_policy,
+                          odometer_queue=odometer_queue)
         return sensors, logger
 
     raise NotImplementedError(

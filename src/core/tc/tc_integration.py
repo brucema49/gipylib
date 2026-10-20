@@ -36,6 +36,7 @@ from src.core.data_types import (
     GnssSolution,
     ImuMeasurement,
     IncrementImuData,
+    OdometerMeasurement,
 )
 from src.core.ins.attitude import euler2dcm, att_caln2e, dcm2quat
 from src.core.ins.earth_param import cal_Ce2n, ecef2llh
@@ -1359,6 +1360,16 @@ class TcIntegration:
         if not current_propagated and segment_current.timestamp > cur.timestamp:
             self._propagate_increment_segment(cur, segment_current)
             self._emit_propagation()
+
+    def add_odometer(self, odometer: OdometerMeasurement) -> None:
+        """添加里程计观测: 交给约束管理器按时间戳消费。
+
+        与 ``LcIntegration.add_odometer`` 完全一致：观测进入
+        ``MotionConstraintManager`` 队列，由后续第一个
+        ``imu.timestamp >= odometer.timestamp`` 的 IMU 历元取用，
+        对里程计与 IMU 的频率差异不做任何假设。
+        """
+        self.motion.push_odometer(odometer)
 
     def add_gnss(self, obsr, obsb, nav) -> None:
         """添加 GNSS 原始观测: append 到 pending_obs deque。"""

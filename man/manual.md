@@ -42,8 +42,9 @@
   - [3.10 ZUPT 配置](#310-zupt-配置)
   - [3.11 ZARU 配置](#311-zaru-配置)
   - [3.12 静态检测配置](#312-静态检测配置)
-  - [3.13 可选状态参数开关](#313-可选状态参数开关)
-  - [3.14 单位与 PSD 换算总表](#314-单位与-psd-换算总表)
+  - [3.13 里程计配置（odometer）](#313-里程计配置odometer)
+  - [3.14 可选状态参数开关](#314-可选状态参数开关)
+  - [3.15 单位与 PSD 换算总表](#315-单位与-psd-换算总表)
 - [4. 紧组合配置 (tc)](#4-紧组合配置-tc)
 - [5. 输出配置 (output)](#5-输出配置-output)
 - [6. 配置校验规则](#6-配置校验规则)
@@ -343,7 +344,9 @@ ins_lc:                    # 仅 ins.enabled=lc 生效 (TC 模式下休眠)
 
 **约束互斥逻辑**：
 - 静态（GNSS 速度 < `static_speed_threshold`）：ZUPT + ZARU（互斥于 NHC）
-- 运动：NHC（互斥于 ZUPT/ZARU）
+- 运动：NHC + 里程计（互斥于 ZUPT/ZARU；NHC 与里程计约束同一条 `v^v` 的不同分量，不互斥）
+
+里程计开关 `odometer_enable` 与输入文件配置见 [3.13 里程计配置](#313-里程计配置odometer)。
 
 ### 3.4 初始对准
 
@@ -498,7 +501,79 @@ ins_lc:                    # 仅 ins.enabled=lc 生效 (TC 模式下休眠)
 | `static_gamma_mag` | float | `50.0` | MAG 阈值 |
 | `static_gamma_are` | float | `50.0` | ARE 阈值 |
 
-### 3.13 可选状态参数开关
+### 3.13 里程计配置（odometer）
+
+**适用模式**：松紧组合共用 —— 写入 `ins` 段（`ins.enabled=lc` 与 `tc` 都会读取）。
+
+里程计提供**车体前向速度**伪观测（轮速计、虚拟里程计或真值换算的速度），
+与 NHC 正交：里程计约束前向分量（`v^v[0]`），NHC 约束侧向/垂向（`v^v[1:3]`）。
+算法参考 ignav `ins-odo.cc`（`ve2vr` + `odohvr` + `odofilt`），量测方程见
+[里程计模块](../docs/里程计模块.md)。
+
+| 参数 | 类型 | 默认值 | 单位 | 说明 |
+|------|------|--------|------|------|
+| `odometer_enable` | int | `0` | — | 里程计开关：0=关 / 1=开（`ins.enabled=off` 时不允许开启） |
+| `odometer_data_path` | str | `""` | — | 里程计速度文件路径（开启时必填） |
+| `odometer_format` | str | `"gpst"` | — | 时间列格式：`gpst`=week,sow,v / `sow`=sow,v / `unix`=unix_time,v |
+| `odometer_week` | int | `gnss.week` | — | `odometer_format="sow"` 时使用的 GPS 周号 |
+| `odometer_time_offset_s` | float | `0.0` | s | 统一时间偏移（补偿录取延迟） |
+| `odometer_std` | float | `0.2` | m/s | 前向速度观测标准差 |
+| `odometer_scale` | float | `1.0` | — | 轮径/刻度比例因子（`z = scale · v_odo`） |
+| `odometer_scale_std` | float | `0.02` | — | 比例/滑移相对误差，按 `(scale_std·|z|)²` 计入 R |
+| `odometer_max_gyro` | float | `30.0` | deg/s | 角速率 guard（剧烈转弯跳过该历元） |
+| `odometer_max_innov` | float | `5.0` | m/s | 创新 guard（超限判定打滑/失效，丢弃该历元） |
+| `odometer_max_age_s` | float | `2.0` | s | 观测最大可用时延：最新一条仍比当前 IMU 历元早于此值时丢弃（防里程计文件早于 IMU 起点时把过期车速当观测），默认兼容 1 Hz 里程计 |
+| `odometer_decimation` | int | `1` | epoch | 施加周期：1=每个 IMU 历元，N=每 N 个历元 |
+| `odometer_warmup` | int | `1` | 次 | 至少多少次 GNSS 量测更新后才施加（等初始速度收敛） |
+
+**数据文件格式**（逗号或空白分隔，`#`/`%` 开头为注释，首个非数值行按表头跳过）：
+
+```text
+# gpst:  week, sow, v_forward [, v_lateral [, v_vertical]]
+2046,357453.000,5.25
+# sow:   357453.000,5.25
+# unix:  1786533963.000,5.25
+```
+
+- 只使用第一列速度（前向）；后两列可缺省，或给 0；**多余列直接忽略**，
+  防止把真值/误差列误带进解算。
+- 时间戳必须严格递增（乱序报错，不做静默排序）。
+
+**频率与 IMU 解耦**：里程计的采样率不必等于 IMU 采样率（100 Hz、10 Hz、1 Hz
+均可）。观测进入约束管理器的时间戳队列，由**第一个不早于它的 IMU 历元**
+消费；同一历元内积压多条时只取最新一条。因此里程计频率高于 IMU 时不会
+重复约束，低于 IMU 时也不会被插值成假观测。
+
+**与静态检测的关系**：静止历元只用 ZUPT/ZARU，里程计观测在该历元被丢弃
+（零速已由 σ 更小的 ZUPT 覆盖，重复约束等于把同一信息计两次）。
+
+**开销与 decimation**：里程计约束是 1 维 Joseph 更新，但每次更新都要做一次
+闭环反馈（重建状态）。实测 100 Hz 里程计 + 100 Hz IMU（`odometer_decimation: 1`）
+在 cpt0870 30 分钟数据集上使 LC 运行时间从 141 s 增至 649 s；改用
+`odometer_decimation: 10`（10 Hz）后更新次数降一个数量级，精度差异可忽略。
+除非确实需要高频轮速信息，建议 100 Hz 输入配 `odometer_decimation: 5~10`。
+
+**数据流**：`Logger/TcLogger` 只把"当前 IMU 已覆盖时刻之前"的里程计观测投放给
+约束队列（本地前瞻 500 条），其余数据留在有界队列里反压读取线程。因此静态文件
+源不会在解算刚开始时被一次性抽干，也不会挤占内存。
+
+**由真值生成测试用里程计文件**：
+
+```bash
+# 真值 (ECEF 速度) → 100 Hz 里程计 (与 IMU 同频)
+python tools/make_odometer_from_truth.py data/truth.csv \
+    --vel-frame ecef --resample 100 -o data/odometer_100hz.csv
+
+# 真值原采样率 (5 Hz) → 直接验证"里程计频率≠IMU频率"
+python tools/make_odometer_from_truth.py a-kfgins-data/truth.nav \
+    -o data/odometer_5hz.txt --time-format sow
+
+# 手机参考解 hm4ref.pos (自带 ECEF 速度与 roll/pitch/heading)
+python tools/make_odometer_from_truth.py phone1515/hm4ref.pos \
+    --resample 100 -o phone1515/odometer_100hz.csv
+```
+
+### 3.14 可选状态参数开关
 
 **适用模式**：松紧组合共用 —— 写入 `ins` 段。
 
@@ -513,7 +588,7 @@ ins_lc:                    # 仅 ins.enabled=lc 生效 (TC 模式下休眠)
 
 > 启用杆臂在线估计后，`.rslt` 文件每行追加 6 列（lever_x, lever_y, lever_z, sdlx, sdly, sdlz）。杆臂参数 1Hz 更新频率，Qins=3 时更新。
 
-### 3.14 单位与 PSD 换算总表
+### 3.15 单位与 PSD 换算总表
 
 #### 3.14.1 基本单位约定
 
@@ -734,6 +809,7 @@ output:
 8. **零偏相关时间**：`gyro_bias_corr_time_s` / `acce_bias_corr_time_s` 必须是正数或 `+inf`；`0`、负数、`nan` 报错
 9. **`external` 模式约束**：`ins.enabled` 必须为 `lc`，`data_rate` 必须为 100
 10. **`internal` 模式约束**：`positioning_mode` 必填（spp/rtd/rtk）；`rover_path`、`eph_path` 必填；`rtk`/`rtd` 模式 `base_path` 必填；`ins.enabled=lc/tc` 时 `imu_data_path` 必填
+11. **里程计校验**（见 [3.13](#313-里程计配置odometer)）：`odometer_format` ∈ {gpst, sow, unix}；`odometer_std`/`odometer_scale`/`odometer_max_gyro`/`odometer_max_innov` 必须为正；`odometer_scale_std` ≥ 0；`odometer_decimation` ≥ 1；`odometer_warmup` ≥ 0；`odometer_enable=1` 时 `ins.enabled` 必须为 `lc`/`tc` 且 `odometer_data_path` 必填；配置的里程计文件必须是可解析的非空文本（`src/utility/input_validation.py`）
 
 ---
 
@@ -924,3 +1000,27 @@ output:
 ```
 
 输出文件中位置列为 ECEF [x, y, z]（米），时间列为 `YYYY/MM/DD HH:MM:SS.sss` 格式，并生成 `.trace` 文件（detail 级别）。
+
+### 7.7 松组合 + 里程计约束
+
+```yaml
+ins:
+  enabled: "lc"
+  imu_data_path: "data/cpt_euroc.csv"
+  data_rate: 100
+  # --- 里程计 (前向速度辅助) ---
+  odometer_enable: 1
+  odometer_data_path: "data/odometer_100hz.csv"
+  odometer_format: "gpst"        # 文件时间列: week,sow,v_forward
+  odometer_std: 0.2              # m/s, 轮速计噪声+滑移
+  odometer_scale: 1.0            # 轮径刻度修正
+  odometer_scale_std: 0.02       # 2% 比例误差 → R 随速度增长
+  odometer_max_gyro: 30.0        # deg/s, 剧烈转弯跳过
+  odometer_max_innov: 5.0        # m/s, 超限判定打滑并丢弃该历元
+  odometer_decimation: 1         # 1=每个 IMU 历元（100 Hz；长数据集可放宽到 5~10）
+  odometer_warmup: 1             # 至少 1 次 GNSS 更新后启用
+```
+
+里程计文件可由真值生成（见 [3.13](#313-里程计配置odometer)）。里程计频率与
+`data_rate` 无需一致：低于 IMU 频率时观测在最近的后续 IMU 历元生效，
+高于 IMU 频率时同一历元只取最新一条。

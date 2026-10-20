@@ -38,6 +38,11 @@ logger = logging.getLogger(__name__)
 # events; it does not resample or alter either sensor timestamp.
 _GNSS_IMU_TIME_TOLERANCE_S = 1.0e-6
 
+# 里程计本地缓冲上限 [条]。里程计文件是静态数据源，读取速度远快于解算速度，
+# 若每轮把队列全部抽干，观测会一次性涌进约束队列（并可能在实际使用前被
+# 丢弃）。这里只前瞻有限条数，其余靠有界队列反压传感器线程。
+_ODOMETER_LOOKAHEAD = 500
+
 
 class _GnssMaskRun:
     """Track one logger's mask-window transitions and epoch count."""
@@ -116,12 +121,14 @@ class Logger(Thread):
         control: ThreadControl 线程控制
         gnss_writer: 可选的 SolutionWriter，同时输出纯 GNSS .pos
         lc_stream: 可选的 LcStream，增量运行松组合 EKF 流式输出 RTKLC.pos
+        odometer_queue: 可选的里程计队列（不改变 IMU/GNSS 事件循环节奏）
     """
 
     def __init__(self, imu_queue: Queue, gnss_queue: Queue,
                  writer: AlignedWriter, aligner: Aligner,
                  control: ThreadControl, gnss_writer=None,
-                 lc_stream=None, gnss_mask_policy=None):
+                 lc_stream=None, gnss_mask_policy=None,
+                 odometer_queue: Queue | None = None):
         Thread.__init__(self, name="Logger", daemon=True)
         self.imu_queue = imu_queue
         self.gnss_queue = gnss_queue
@@ -130,6 +137,10 @@ class Logger(Thread):
         self.control = control
         self.gnss_writer = gnss_writer
         self.lc_stream = lc_stream
+        self.odometer_queue = odometer_queue
+        self.odometer_eof = False
+        # 里程计本地前瞻缓冲（按时间戳升序），只喂到当前 IMU 已经覆盖的时刻
+        self._odometer_buffer: deque = deque()
         self.gnss_mask_policy = (
             gnss_mask_policy
             if getattr(gnss_mask_policy, "enabled", False) else None)
@@ -170,6 +181,8 @@ class Logger(Thread):
 
                 # 3. EOF sentinel
                 if gnss is None:
+                    # 先排空里程计: 剩余 IMU 在最后阶段被喂入时还应能看到它们
+                    self._drain_odometer_queue()
                     if self.gnss_mask_policy is not None:
                         if self.lc_stream is not None:
                             while self._lc_imu_buffer:
@@ -234,6 +247,8 @@ class Logger(Thread):
                 #    同时间戳 GNSS 先于 IMU（与批处理排序一致）
                 #    GNSS 后的 IMU (t >= gnss.t) 触发 GVINS 插值+融合
                 if self.lc_stream is not None:
+                    # 里程计只投放到"本轮 IMU 已覆盖的时刻", 保持与解算同步
+                    self._drain_odometer_queue(feed_cutoff)
                     before = []
                     after = []
                     while self._lc_imu_buffer:
@@ -336,6 +351,40 @@ class Logger(Thread):
         self._mask_run.observe_success(
             getattr(self.lc_stream, "last_gnss_update_time", None))
 
+    def _drain_odometer_queue(self, cutoff: float | None = None) -> None:
+        """把里程计观测喂给 LcStream，仅限时间戳不晚于 ``cutoff`` 的部分。
+
+        静态文件源的速度远快于解算速度：如果每轮把队列抽干，整份里程计会在
+        解算刚开始时一次性涌进约束队列（LC 尚未初始化时还会被当成"过期"）。
+        因此只前瞻 ``_ODOMETER_LOOKAHEAD`` 条到本地缓冲，并按 ``cutoff``
+        （当前已经喂到解算里的 IMU 覆盖时刻）逐条投放；剩余数据留在有界队列
+        里对传感器线程形成反压。``cutoff=None`` 表示全部投放（仅 EOF 使用）。
+        """
+        if self.odometer_queue is None or self.lc_stream is None:
+            return
+        while True:
+            while len(self._odometer_buffer) < _ODOMETER_LOOKAHEAD:
+                try:
+                    item = self.odometer_queue.get_nowait()
+                except Empty:
+                    break
+                if item is None:
+                    self.odometer_eof = True
+                    continue
+                if isinstance(item, SensorData):
+                    item = item.odometer
+                if item is not None:
+                    self._odometer_buffer.append(item)
+            fed = False
+            while self._odometer_buffer and (
+                    cutoff is None
+                    or self._odometer_buffer[0].timestamp <= cutoff):
+                self.lc_stream.feed_odometer(self._odometer_buffer.popleft())
+                fed = True
+            # 有截止时刻时每轮只推进一步; cutoff=None (EOF) 时清空为止
+            if cutoff is not None or not fed:
+                break
+
     def _drain_imu_queue(self):
         """非阻塞搬运 imu_queue 到 aligner 缓冲。
 
@@ -385,12 +434,17 @@ class TcLogger(Thread):
 
     def __init__(self, imu_queue: Queue, gnss_queue: Queue,
                  tc_stream, control: ThreadControl,
-                 harvest_window: float = 1.0, gnss_mask_policy=None):
+                 harvest_window: float = 1.0, gnss_mask_policy=None,
+                 odometer_queue: Queue | None = None):
         Thread.__init__(self, name="TcLogger", daemon=True)
         self.imu_queue = imu_queue
         self.gnss_queue = gnss_queue
         self.tc_stream = tc_stream
         self.control = control
+        self.odometer_queue = odometer_queue
+        self.odometer_eof = False
+        # 里程计本地前瞻缓冲（按时间戳升序）
+        self._odometer_buffer: deque = deque()
         self.harvest_window = float(harvest_window)
         self.gnss_mask_policy = (
             gnss_mask_policy
@@ -449,6 +503,7 @@ class TcLogger(Thread):
 
                 # 3. EOF sentinel
                 if gnss is None:
+                    self._drain_odometer_queue()
                     if self._masking_enabled:
                         while self._tc_imu_buffer:
                             self._feed_tc_imu(self._tc_imu_buffer.popleft())
@@ -515,6 +570,8 @@ class TcLogger(Thread):
                 #    超出的留在缓冲给下一个 GNSS 历元
                 #    同时间戳 GNSS 先于 IMU（与批处理排序一致）
                 #    GNSS 后的 IMU (t >= gnss.t) 触发 GVINS 插值+融合
+                # 里程计只投放到本轮 IMU 已覆盖的时刻, 保持与解算同步
+                self._drain_odometer_queue(feed_cutoff)
                 before, after = self._partition_imu_window(
                     t_gnss, feed_cutoff=feed_cutoff)
                 for imu in before:
@@ -590,6 +647,32 @@ class TcLogger(Thread):
         self.tc_stream.feed_imu(imu)
         self._mask_run.observe_success(
             getattr(self.tc_stream, "last_gnss_update_time", None))
+
+    def _drain_odometer_queue(self, cutoff: float | None = None) -> None:
+        """把里程计观测喂给 TcStream，语义与 LC 版完全一致。"""
+        if self.odometer_queue is None:
+            return
+        while True:
+            while len(self._odometer_buffer) < _ODOMETER_LOOKAHEAD:
+                try:
+                    item = self.odometer_queue.get_nowait()
+                except Empty:
+                    break
+                if item is None:
+                    self.odometer_eof = True
+                    continue
+                if isinstance(item, SensorData):
+                    item = item.odometer
+                if item is not None:
+                    self._odometer_buffer.append(item)
+            fed = False
+            while self._odometer_buffer and (
+                    cutoff is None
+                    or self._odometer_buffer[0].timestamp <= cutoff):
+                self.tc_stream.feed_odometer(self._odometer_buffer.popleft())
+                fed = True
+            if cutoff is not None or not fed:
+                break
 
     def _drain_imu_queue(self):
         """非阻塞搬运 imu_queue 到 TC 缓冲。

@@ -7,6 +7,8 @@
   时间戳为 Unix 纳秒，坐标系为 RFU (Right-Front-Up)
 - PosSolFormator: 解析 rtklib POS 格式 GNSS 结果
   数据行: yyyy/mm/dd hh:mm:ss.s  x  y  z  Q  ns  sdx  sdy  sdz  sdxy  sdyz  sdzx  age  ratio
+- OdometerFormator: 解析里程计前向速度文件
+  数据行: week sow v_fwd [v_lat [v_down]] / sow v_fwd / unix_time v_fwd
 
 输入的 GPS 周+周内秒在解码时转换为 Unix 时间戳（与 rtklib-py gtime_t 一致）。
 EuRoC 格式的纳秒时间戳除以 1e9 转换为 Unix 秒时间戳。
@@ -19,6 +21,7 @@ import numpy as np
 from src.core.data_types import (
     GnssSolution,
     ImuMeasurement,
+    OdometerMeasurement,
     RateImuData,
     SensorData,
 )
@@ -226,6 +229,112 @@ class GreatMsfRateImuFormator(FormatorBase):
             week=self.week,
             payload=RateImuData(gyro=gyro, accel=accel),
         ))
+
+
+class OdometerFormator(FormatorBase):
+    """里程计速度文本解码（每行一次前向速度观测）。
+
+    列布局（逗号或空白分隔均可）::
+
+        time_format = gpst : week sow v_forward [v_lateral [v_vertical]]
+        time_format = sow  : sow v_forward [v_lateral [v_vertical]]
+        time_format = unix : unix_time v_forward [v_lateral [v_vertical]]
+
+    - 超出前向分量之外的三列视为可选：只给一列时侧向/垂向填 0；
+      多给的列直接忽略，避免把真值/误差列误当观测带入解算
+      （与 gipylib-plus 的 CSV 读取器一致的"只认前五列"策略）；
+    - 首行若非数值则视为表头跳过一次，其余行必须逐行可解析；
+    - 时间戳必须严格递增（乱序直接报错，不做静默排序）。
+
+    Args:
+        week: ``time_format='sow'`` 时使用的 GPS 周号
+        time_format: ``gpst`` / ``sow`` / ``unix``
+        time_offset_s: 统一时间偏移（加到时间戳上，用于补偿录取延迟）
+    """
+
+    _TIME_FORMATS = ("gpst", "sow", "unix")
+
+    def __init__(self, week: int = 0, time_format: str = "gpst",
+                 time_offset_s: float = 0.0):
+        fmt = str(time_format).strip().lower()
+        if fmt not in self._TIME_FORMATS:
+            raise ValueError(
+                f"Unsupported odometer time format '{time_format}', "
+                f"expected one of {self._TIME_FORMATS}"
+            )
+        offset = float(time_offset_s)
+        if not np.isfinite(offset):
+            raise ValueError("odometer time_offset_s must be finite")
+        self.week = int(week)
+        self.time_format = fmt
+        self.time_offset_s = offset
+        self._last_timestamp: Optional[float] = None
+        self._header_seen = False
+
+    def decode(self, line: str) -> Optional[SensorData]:
+        text = line.strip()
+        if not text or text.startswith(("#", "%")):
+            return None
+        fields = [field.strip() for field in
+                  (text.split(",") if "," in text else text.split())]
+        fields = [field for field in fields if field]
+        n_time = 2 if self.time_format == "gpst" else 1
+        if len(fields) < n_time + 1:
+            raise ValueError(
+                f"odometer row requires at least {n_time + 1} columns, "
+                f"got {len(fields)}"
+            )
+
+        try:
+            values = np.array(
+                [float(field) for field in fields[:n_time + 3]],
+                dtype=np.float64)
+        except ValueError:
+            # gipylib-plus 的预测 CSV 带表头，允许首行表头一次。
+            if not self._header_seen:
+                self._header_seen = True
+                return None
+            raise ValueError("odometer row contains non-numeric fields "
+                             f"after the first data row: {text!r}") from None
+        if not np.all(np.isfinite(values)):
+            raise ValueError("odometer row must contain finite values")
+
+        if self.time_format == "gpst":
+            week = int(values[0])
+            sow = float(values[1])
+            timestamp = gpst_to_unix(week, sow)
+        elif self.time_format == "sow":
+            week = self.week
+            sow = float(values[0])
+            timestamp = gpst_to_unix(week, sow)
+        else:  # unix
+            timestamp = float(values[0])
+            week, sow = unix_to_gpst(timestamp)
+            sow = None  # 由时间戳派生, 不保留"原始周内秒"语义
+
+        timestamp += self.time_offset_s
+        if not np.isfinite(timestamp):
+            raise ValueError("odometer timestamp must be finite")
+        if (self._last_timestamp is not None
+                and timestamp <= self._last_timestamp):
+            raise ValueError(
+                "odometer timestamps must strictly increase, "
+                f"got {timestamp!r} after {self._last_timestamp!r}"
+            )
+        self._last_timestamp = timestamp
+        self._header_seen = True
+
+        velocity = np.zeros(3, dtype=np.float64)
+        velocity[:values.size - n_time] = values[n_time:]
+        return SensorData(
+            tag="odometer",
+            odometer=OdometerMeasurement(
+                timestamp=timestamp,
+                week=week,
+                velocity=velocity,
+                sow=sow,
+            ),
+        )
 
 
 class PosSolFormator(FormatorBase):

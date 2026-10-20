@@ -23,7 +23,13 @@ from typing import List, Optional
 
 import numpy as np
 
-from src.core.data_types import AlignedBlock, GnssSolution, ImuMeasurement, InsState
+from src.core.data_types import (
+    AlignedBlock,
+    GnssSolution,
+    ImuMeasurement,
+    InsState,
+    OdometerMeasurement,
+)
 from src.core.ins.initializer import InsInitializer, InitMode
 from src.core.ins.lc_estimator import LcEstimator
 from src.core.ins.lc_integration import LcIntegration
@@ -60,6 +66,9 @@ class LcStream:
         self._last_q = 5  # 最近 GNSS quality (初值 5=SPP, feed_gnss 时更新)
         self._last_gnss_update_time: float | None = None
         self._output_count = 0
+        # 预初始化阶段缓存的里程计观测 (只留最新一条), 初始化后补喂
+        self._pending_odometer: Optional[OdometerMeasurement] = None
+        self._odometer_count = 0
 
         # KF-GINS 对齐诊断输出。默认关闭；配置路径后在指定 SOW 窗口写一条
         # JSONL 记录，包含 F/Phi/Q/H/R/K 以及 GNSS 反馈增量。
@@ -134,6 +143,19 @@ class LcStream:
         self._last_gnss_ns = gnss.num_sv
         self._last_q = gnss.quality
 
+    def feed_odometer(self, odometer: OdometerMeasurement) -> None:
+        """喂入里程计观测。
+
+        未初始化时只缓存最新一条（初始化不使用里程计），初始化成功后补喂，
+        避免起始几秒的里程计观测被整段丢弃。之后直接进约束队列，由 IMU
+        历元按时间戳取用——里程计频率与 IMU 频率无需一致。
+        """
+        if not self._initialized:
+            self._pending_odometer = odometer
+            return
+        self._integ.add_odometer(odometer)
+        self._odometer_count += 1
+
     # ===== 初始化 =====
 
     def _try_init(self) -> None:
@@ -187,6 +209,11 @@ class LcStream:
         )
         self._si = StateIndex.from_config(self.config)
         self._initialized = True
+        # 补喂初始化期间缓存的最新一条里程计观测
+        pending_odometer = getattr(self, "_pending_odometer", None)
+        if pending_odometer is not None:
+            self._integ.add_odometer(pending_odometer)
+            self._pending_odometer = None
         self._last_gnss_update_time = float(gnss.timestamp)
         # 初始化用 GNSS 的 quality / num_sv 作为后续 per-IMU 输出的最近 GNSS 元数据
         self._last_q = gnss.quality
@@ -340,5 +367,13 @@ class LcStream:
         """流式结束，返回总输出数。"""
         if not self._initialized:
             logger.warning("LcStream: 未初始化，仅输出纯 GNSS 结果")
+        if getattr(self, "_odometer_count", 0):
+            logger.info(f"LcStream 里程计观测: {self._odometer_count} 条")
+        integ = getattr(self, "_integ", None)
+        if integ is not None:
+            counts = {k: v for k, v in
+                      getattr(integ.motion, "applied_counts", {}).items() if v}
+            if counts:
+                logger.info(f"LcStream 约束更新次数: {counts}")
         logger.info(f"LcStream 输出: {self._output_count} 历元")
         return self._output_count

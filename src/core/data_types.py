@@ -147,6 +147,48 @@ class InsState:
     accel_scale: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=np.float64))
 
 
+@dataclass(frozen=True)
+class OdometerMeasurement:
+    """里程计速度观测（v 系, FRD：前-右-下）。
+
+    里程计只测车体前向速度（轮速/虚拟里程计），故 ``velocity[0]`` 是唯一
+    参与量测更新的分量；``velocity[1:]`` 由支持三列的输入格式填写，仅作
+    记录，不进入约束（侧向/垂向仍由 NHC 负责）。
+
+    Attributes:
+        timestamp: Unix 时间戳（秒，与 ImuMeasurement 同一时间系）
+        week: GPS 周号（便利字段）
+        velocity: [3] 车体 v 系速度 (m/s)
+        sow: 原始 GPS 周内秒（可选，避免 Unix 浮点回算）
+    """
+
+    timestamp: float
+    week: int
+    velocity: np.ndarray
+    sow: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        velocity = np.asarray(self.velocity, dtype=np.float64)
+        if velocity.shape != (3,):
+            raise ValueError("odometer velocity must contain three axes")
+        if not np.all(np.isfinite(velocity)):
+            raise ValueError("odometer velocity must be finite")
+        if not np.isfinite(self.timestamp):
+            raise ValueError("odometer timestamp must be finite")
+        object.__setattr__(self, "timestamp", float(self.timestamp))
+        object.__setattr__(self, "week", int(self.week))
+        object.__setattr__(self, "velocity", velocity)
+        if self.sow is not None:
+            if not np.isfinite(self.sow):
+                raise ValueError("odometer SOW must be finite")
+            object.__setattr__(self, "sow", float(self.sow))
+
+    @property
+    def forward_speed(self) -> float:
+        """车体前向速度 (m/s)。"""
+        return float(self.velocity[0])
+
+
 @dataclass
 class AlignedBlock:
     """对齐后的块数据：1 个 GNSS + N 个 IMU。"""
@@ -157,10 +199,11 @@ class AlignedBlock:
 @dataclass
 class SensorData:
     """传感器数据统一容器（一次只承载一种类型）。"""
-    tag: str                                  # "imu" / "gnss_solution" / "gnss_raw"
+    tag: str                                  # "imu" / "gnss_solution" / "gnss_raw" / "odometer"
     imu: Optional[ImuMeasurement] = None
     gnss_solution: Optional[GnssSolution] = None
     gnss_raw: Optional[tuple] = None          # (obsr, obsb, nav) 原始观测 (TC 模式)
+    odometer: Optional[OdometerMeasurement] = None
 
 
 @dataclass(frozen=True)

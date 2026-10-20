@@ -13,10 +13,12 @@
        time_update(head), 触发 GNSS 量测更新 + 反馈, 再推进 tail
      - 若 gnss.t > imu.t: 留给后续 IMU, 跳出循环
   2. 推进当前 IMU: imupre←cur, imucur←imu, time_update(imu)
-  3. 约束更新: NHC/ZUPT/ZARU (per-IMU, decimation 控制, 互斥)
+  3. 约束更新: NHC/ZUPT/ZARU/里程计 (per-IMU, decimation 控制, 互斥)
 
 GNSS 由 add_gnss 入队, 不直接触发更新 (等 IMU 跨越 gnss.t 时触发)。
-NHC/ZUPT/ZARU 由 IMU 触发 (decimation), 不依赖 GNSS。
+NHC/ZUPT/ZARU/里程计 由 IMU 触发 (decimation), 不依赖 GNSS。
+里程计由 add_odometer 入队, 由约束管理器按时间戳在最近 IMU 历元消费,
+因此里程计频率不需要等于 IMU 频率。
 """
 import collections
 import dataclasses
@@ -26,7 +28,12 @@ from typing import Optional
 
 import numpy as np
 
-from src.core.data_types import IncrementImuData, GnssSolution, ImuMeasurement
+from src.core.data_types import (
+    GnssSolution,
+    ImuMeasurement,
+    IncrementImuData,
+    OdometerMeasurement,
+)
 from src.core.ins.interpolator import (
     imu_interpolate_linear,
     split_increment_at_gnss,
@@ -343,6 +350,16 @@ class LcIntegration:
     def add_gnss(self, gnss: GnssSolution) -> None:
         """添加 GNSS: append 到 pending_gnss deque。"""
         self.pending_gnss.append(gnss)
+
+    def add_odometer(self, odometer: OdometerMeasurement) -> None:
+        """添加里程计观测: 交给约束管理器按时间戳消费。
+
+        里程计与 IMU 频率无关，不需要像 GNSS 那样插值到历元边界：
+        观测进入 ``MotionConstraintManager`` 的队列后，由后续第一个
+        ``imu.timestamp >= odometer.timestamp`` 的 IMU 历元（含 GVINS 插值
+        历元）取用——车载里程计的速度在 10~100 ms 内变化远小于其噪声。
+        """
+        self.motion.push_odometer(odometer)
 
     def _apply_gnss_update(self, gnss: GnssSolution) -> None:
         """应用 GNSS 位置/速度量测更新 + 反馈。

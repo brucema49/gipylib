@@ -1,9 +1,10 @@
-"""NHC/ZUPT/ZARU 约束量测更新 (独立模块, 参考 ignav 分离架构)。
+"""NHC/ZUPT/ZARU/里程计 约束量测更新 (独立模块, 参考 ignav 分离架构)。
 
 参考:
 - ignav ins-nhc.cc (bldnhc + nhc): NHC 量测构造 + 滤波
 - ignav ins-zvu.cc  (detstc + zvu): 静态检测 + 零速更新
 - ignav ins-zaru.cc (zaru):         零角速率更新
+- ignav ins-odo.cc  (ve2vr + odoHVR + odofilt): 里程计前向速度约束
 - gici-open nhc_error.cpp:          NHC 残差/协方差由安装角不确定度传播
 - GREAT-MSF gins.cpp motion_state(): 约束触发的运动学判据
 
@@ -14,10 +15,11 @@
 
 约束互斥 (参考 ignav postpos.cc):
   静态 → ZUPT + ZARU
-  运动 → NHC
+  运动 → NHC + 里程计 (两者正交: 里程计约束前向速度, NHC 约束侧向/垂向)
 
 符号约定 (skills/NHC_ZUPT.md §1, 本模块所有 H 矩阵都遵守):
-  Z = h(x̂) - z        h=预测函数, z=量测值 (NHC/ZUPT 的 z=0, ZARU 的 z=imu.gyro)
+  Z = h(x̂) - z        h=预测函数, z=量测值 (NHC/ZUPT 的 z=0, ZARU 的 z=imu.gyro,
+                       里程计的 z=scale·v_odo)
   H = -M⁻¹·∂h/∂x_true  M 为反馈映射: pos/vel/imu_leverarm 为 -I, bias/imu_angle 为 +I
   ξ = K·Z, K = P Hᵀ (H P Hᵀ + R)⁻¹   (LcEstimator.joseph_update)
   施加反馈后 r(new) = h(new) - z ≈ Z - H·ξ
@@ -26,7 +28,7 @@ import math
 
 import numpy as np
 
-from src.core.data_types import ImuMeasurement, InsState
+from src.core.data_types import ImuMeasurement, InsState, OdometerMeasurement
 from src.core.ins.state_index import StateIndex
 from src.core.ins.transfer_matrix import skew
 
@@ -149,8 +151,114 @@ class Nhc:
         return Z, H, R
 
 
+class Odometer:
+    """里程计前向速度量测构造 (v 系, 单行 H)。
+
+    对应 ignav ins-odo.cc ``ve2vr`` + ``odoHVR`` 的 1 维版本。与 ignav 的
+    差异只在参数化方式, 不在物理模型:
+
+    ignav 在车体后轴系 r 与 IMU b 系之间显式维护 ``Cbr``/``rbl``/``os`` 并
+    估计比例因子; 本项目沿用 NHC 已有的 v 系约定 (``R_b^v`` 由 IMU 安装角
+    ``[pitch, yaw]`` 构造, 杆臂用状态里的 ``imu_leverarm``), 里程计与 v 系
+    x 轴对齐, 比例因子作为**配置常数** ``odometer_scale`` 使用
+    (``odometer_scale_std`` 只进入 R, 不新增状态)。
+
+    量测方程::
+
+        v^v = R_b^v · C_e^b · v^e + R_b^v · [ω_ib^b ×] · l_imu^b
+        h(x) = v^v[0]                    (前向速度预测)
+        z    = odometer_scale · v_odo    (里程计前向速度观测)
+        Z    = h(x̂) - z
+
+    H (N = si.dim):
+      vel          : (R_b^v · C_e^b)[0, :]
+      att          : (R_b^v · C_e^b · [v^e ×])[0, :]
+      gyro_bias    : -(R_b^v · [l_imu^b ×])[0, :]
+      imu_angle    : ([v^v ×] · [R_b^v ŷ, ẑ])[0, :]        (可选)
+      imu_leverarm : (R_b^v · [ω_ib^b ×])[0, :]            (可选)
+
+    与 NHC 的关系: 同一条 ``v^v`` 的前三个分量被两类约束分别使用 ——
+    里程计取分量 0 (前向, 量测非零), NHC 取分量 1/2 (侧向/垂向, 量测为零)。
+    因此两者的 H 表达式完全同源, 只是取行不同。
+
+    > 杆臂项用 ω_ib^b (含地球自转) 而非 ignav 的 ω_eb^b: 二者相差
+    > ‖ω_ie‖·‖l‖ ≈ 7.3e-5·1 m/s, 远低于 ``odometer_std`` (0.1~0.5 m/s),
+    > 与本模块 NHC 的约定保持一致。
+
+    R (1×1, 速度相关项):
+      R = odometer_std² + (odometer_scale_std · |z|)²
+    第二项把"比例因子/滑移随速度增长"的误差归一化成噪声: 静止时几乎为 0,
+    高速时 R 自动放大, 不需要按速度分段调阈值。
+    """
+
+    def __init__(self, config: dict):
+        ins_cfg = config.get("ins", {}) if config else {}
+        self.std = float(ins_cfg.get("odometer_std", 0.2))          # m/s
+        self.scale = float(ins_cfg.get("odometer_scale", 1.0))     # 无量纲
+        self.scale_std = float(ins_cfg.get("odometer_scale_std", 0.02))
+        if self.std <= 0.0:
+            raise ValueError("ins.odometer_std must be positive")
+        if self.scale <= 0.0:
+            raise ValueError("ins.odometer_scale must be positive")
+        if self.scale_std < 0.0:
+            raise ValueError("ins.odometer_scale_std must be nonnegative")
+        self.R_b_v = np.eye(3, dtype=np.float64)
+        self.imu_angle = np.zeros(2, dtype=np.float64)
+        self.imu_leverarm = np.zeros(3, dtype=np.float64)
+
+    def update_from_state(self, state: InsState) -> None:
+        """从 InsState 刷新 R_b^v / imu_angle / imu_leverarm (与 Nhc 一致)。"""
+        self.imu_angle = state.imu_angle.copy()
+        self.imu_leverarm = state.imu_leverarm.copy()
+        self.R_b_v = _build_R_b_v(self.imu_angle[0], self.imu_angle[1])
+
+    def build_meas(self, state: InsState, imu: ImuMeasurement,
+                   si: StateIndex, odometer: OdometerMeasurement) -> tuple:
+        """构造里程计量测 (单行, N = si.dim)。
+
+        Returns:
+            (Z[1], H[1, N], R[1, 1])
+        """
+        self.update_from_state(state)
+
+        C_e_b = state.C_b_e.T
+        v_e = state.vel_e
+        w_b_ib = imu.rate_view().gyro - state.gyro_bias
+        l_imu_b = self.imu_leverarm
+
+        Rbv_Ceb = self.R_b_v @ C_e_b
+        v_v = Rbv_Ceb @ v_e + self.R_b_v @ skew(w_b_ib) @ l_imu_b
+
+        z = self.scale * odometer.forward_speed
+        Z = np.array([v_v[0] - z], dtype=np.float64)
+
+        H = np.zeros((1, si.dim), dtype=np.float64)
+
+        # --- 基础 15 维 ---
+        H[0, si.vel:si.vel + 3] = Rbv_Ceb[0, :]
+        H[0, si.att:si.att + 3] = (Rbv_Ceb @ skew(v_e))[0, :]
+        H[0, si.gyro_bias:si.gyro_bias + 3] = \
+            -(self.R_b_v @ skew(l_imu_b))[0, :]
+
+        # --- 可选: 安装角 (与 Nhc 相同的 η × v^v 传播) ---
+        if si.has_imu_angle():
+            J_angle = skew(v_v) @ np.column_stack(
+                (self.R_b_v[:, 1], np.array([0.0, 0.0, 1.0])))
+            H[0, si.imu_angle:si.imu_angle + 2] = J_angle[0, :]
+
+        # --- 可选: IMU 杆臂 ---
+        if si.has_imu_leverarm():
+            H[0, si.imu_leverarm:si.imu_leverarm + 3] = \
+                (self.R_b_v @ skew(w_b_ib))[0, :]
+
+        R = np.array([[
+            self.std ** 2 + (self.scale_std * abs(z)) ** 2
+        ]], dtype=np.float64)
+        return Z, H, R
+
+
 class Constraints:
-    """NHC/ZUPT/ZARU 约束更新器 (独立于 LcEstimator)。
+    """NHC/ZUPT/ZARU/里程计 约束更新器 (独立于 LcEstimator)。
 
     参考 ignav ins-nhc.cc / ins-zvu.cc / ins-zaru.cc 的分离架构:
     - 约束逻辑 (guards + Z/H/R 构造) 在本模块
@@ -166,6 +274,7 @@ class Constraints:
     def __init__(self, config: dict):
         ins_cfg = config.get("ins", {}) if config else {}
         self._nhc = Nhc(config)
+        self._odometer = Odometer(config)
 
         # NHC guards (ignav bldnhc: MAXVEL=0.5 m/s, MAXGYRO=30°/s;
         # gici car_motion_min_velocity=3 m/s 可选)
@@ -183,10 +292,20 @@ class Constraints:
         self.zaru_max_vel = float(ins_cfg.get("zaru_max_vel", 0.1))
         self.zaru_max_gyro = float(ins_cfg.get("zaru_max_gyro", 5.0)) * math.pi / 180.0
 
+        # 里程计 guards (ignav odofilt: γ>30°/s 时跳过; MAXINOV 限创新)
+        self.odometer_max_gyro = (
+            float(ins_cfg.get("odometer_max_gyro", 30.0)) * math.pi / 180.0)
+        self.odometer_max_innov = float(ins_cfg.get("odometer_max_innov", 5.0))
+
     @property
     def nhc_builder(self) -> Nhc:
         """NHC 量测构造器 (对应 ignav bldnhc)。"""
         return self._nhc
+
+    @property
+    def odometer_builder(self) -> Odometer:
+        """里程计量测构造器 (对应 ignav odoHVR)。"""
+        return self._odometer
 
     def build_nhc(self, estimator, imu: ImuMeasurement):
         """NHC 的 guards + 量测构造，**不做**滤波更新。
@@ -310,6 +429,52 @@ class Constraints:
             True=已执行更新, False=guards 未通过
         """
         built = self.build_zaru(estimator, imu)
+        if built is None:
+            return False
+        Z, H, R = built
+        estimator.joseph_update(Z, H, R)
+        return True
+
+    # ===== 里程计 =====
+
+    def build_odometer(self, estimator, imu: ImuMeasurement,
+                       odometer: OdometerMeasurement):
+        """里程计的 guards + 量测构造，不做滤波更新（同 :meth:`build_nhc`）。
+
+        Guards (ignav odofilt):
+          - ‖ω‖ < odometer_max_gyro: 剧烈转弯时轮速与车体速度关系不再成立
+          - |Z| < odometer_max_innov: 创新超限说明里程计失效/打滑或解算发散，
+            该历元整条丢弃（1 维量测无"逐维剔除"可分）
+
+        Returns:
+            (Z, H, R) 或 None（guard 未通过）
+        """
+        if odometer is None:
+            return None
+        # 与 ignav odofilt 一致用本历元 IMU 原始角速率: 约束是在 time_update
+        # 之后调用的, 此时 ins_update.w_b_ib 与它同值, 但不依赖机械编排是否
+        # 刚刚提交 (便于单元测试与离线复算各自独立使用)。
+        gyro_norm = float(np.linalg.norm(imu.rate_view().gyro))
+        if gyro_norm >= self.odometer_max_gyro:
+            return None
+        Z, H, R = self._odometer.build_meas(
+            estimator.state, imu, estimator.si, odometer)
+        if not np.all(np.isfinite(Z)) or abs(float(Z[0])) >= self.odometer_max_innov:
+            return None
+        return Z, H, R
+
+    def odometer(self, estimator, imu: ImuMeasurement,
+                 odometer: OdometerMeasurement) -> bool:
+        """里程计前向速度量测更新 (参考 ignav ins-odo.cc odo)。
+
+        等价于 ``build_odometer`` + ``estimator.joseph_update``。
+        单独使用时用本方法; 交给 ``MotionConstraintManager`` 调度时它走
+        ``build_odometer`` 以便记录残差。
+
+        Returns:
+            True=已执行更新, False=guards 未通过
+        """
+        built = self.build_odometer(estimator, imu, odometer)
         if built is None:
             return False
         Z, H, R = built

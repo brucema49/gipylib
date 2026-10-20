@@ -107,6 +107,9 @@ def validate_input_files(config):
         paths.append(gnss["external_sol_path"])
     if ins["enabled"] != "off":
         paths.append(ins["imu_data_path"])
+        odometer_path = str(ins.get("odometer_data_path", "") or "")
+        if int(ins.get("odometer_enable", 0) or 0) and odometer_path:
+            paths.append(odometer_path)
     for path in paths:
         with open(path, "rb") as stream:
             if not stream.read(1):

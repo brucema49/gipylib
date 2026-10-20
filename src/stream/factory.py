@@ -8,6 +8,7 @@ from src.stream.imu_sensor import ImuSensor
 from src.stream.gnss_sol_sensor import GnssSolSensor
 from src.stream.awesome_sensor import AwesomeGnssSensor, AwesomeImuSensor
 from src.stream.gnss_time_mask import GnssMaskPolicy
+from src.stream.odometer_sensor import OdometerSensor
 
 
 class SensorFactory:
@@ -17,7 +18,8 @@ class SensorFactory:
     def create_sensors(config: dict,
                        imu_queue: Queue,
                        gnss_queue: Queue,
-                       control: ThreadControl) -> List[BaseSensor]:
+                       control: ThreadControl,
+                       odometer_queue: Queue | None = None) -> List[BaseSensor]:
         sensors: List[BaseSensor] = []
         gnss_source = config["gnss"]["gnss_source"]
         ins_enabled = config["ins"]["enabled"]
@@ -83,5 +85,23 @@ class SensorFactory:
             from src.stream.tc_gnss_sensor import TcGnssSensor
             sensors.append(TcGnssSensor(
                 config, gnss_queue, control, mask_policy=mask_policy))
+
+        # 里程计: 松/紧组合共用的速度辅助观测 (ins.enabled=off 时不参与)
+        if ins_enabled in ("lc", "tc") and int(imu_cfg.get("odometer_enable", 0)):
+            odometer_path = str(imu_cfg.get("odometer_data_path", "") or "")
+            if not odometer_path:
+                raise ValueError(
+                    "ins.odometer_data_path is required when "
+                    "ins.odometer_enable=1"
+                )
+            sensors.append(OdometerSensor(
+                odometer_path,
+                # 输入校验路径会以空队列构造传感器 (只做逐行可解析性检查)
+                odometer_queue if odometer_queue is not None else Queue(),
+                control,
+                week=int(imu_cfg.get("odometer_week", week)),
+                odometer_format=str(imu_cfg.get("odometer_format", "gpst")),
+                time_offset_s=float(imu_cfg.get("odometer_time_offset_s", 0.0)),
+            ))
 
         return sensors

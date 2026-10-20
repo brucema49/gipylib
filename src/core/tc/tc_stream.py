@@ -16,7 +16,7 @@ from typing import List, Optional
 
 import numpy as np
 
-from src.core.data_types import ImuMeasurement
+from src.core.data_types import ImuMeasurement, OdometerMeasurement
 from src.core.gnss.rtklib.rtkcmn import sat2prn, uGNSS
 from src.core.tc.tc_integration import TcIntegration
 from src.log.tc_init_propagation_trace import (
@@ -157,6 +157,7 @@ class TcStream:
         self._initialized = False
         self._last_gnss_update_time: float | None = None
         self._output_count = 0
+        self._odometer_count = 0
         self._last_init_gnss_t: float = -1.0  # 避免重复触发 _try_init
 
     @property
@@ -196,6 +197,12 @@ class TcStream:
         if not self._initialized:
             logger.warning("TcStream: 未初始化，无 TC 输出")
             return 0
+        if self._odometer_count:
+            logger.info(f"TcStream 里程计观测: {self._odometer_count} 条")
+        counts = {k: v for k, v in
+                  getattr(self._integ.motion, "applied_counts", {}).items() if v}
+        if counts:
+            logger.info(f"TcStream 约束更新次数: {counts}")
         logger.info(f"TcStream 输出: {self._output_count} 历元")
         return self._output_count
 
@@ -232,6 +239,16 @@ class TcStream:
         latest = getattr(self._integ, "last_gnss_update_time", None)
         if latest is not None:
             self._last_gnss_update_time = float(latest)
+
+    def feed_odometer(self, odometer: OdometerMeasurement) -> None:
+        """喂入里程计观测。
+
+        里程计不参与初始化，直接交给 ``TcIntegration.motion`` 的时间戳队列；
+        初始化回放阶段喂入的历史 IMU 会顺带消费掉队列里已有的观测，
+        因此不需要在 TcStream 里另做缓冲。
+        """
+        self._integ.add_odometer(odometer)
+        self._odometer_count += 1
 
     def feed_gnss_raw(self, obsr, obsb, nav) -> None:
         """喂入原始 GNSS 观测。初始化前缓冲并输出纯GNSS解, 初始化后委托 TcIntegration。"""
