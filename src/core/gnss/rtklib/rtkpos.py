@@ -835,8 +835,16 @@ def udpos(nav, sol):
         Qpv = E.T @ Qp @ E
         nav.P[0:3,0:3] += Qpv
     
-def udbias(nav, obsb, obsr, iu, ir):
-    
+def udbias(nav, obsb, obsr, iu, ir, great_policy=False):
+    """Temporal ambiguity update.
+
+    ``great_policy`` mirrors GREAT-MSF: phase ambiguities are free states
+    updated only by carrier-phase equations.  The code-phase ``bias[i]`` is
+    not injected into the state, because metre-level code noise has a
+    uniformly random fractional part in cycles and destroys the integer
+    property.  Cycle-slip/outage detection is still performed.  Default False
+    keeps the historical RTKLIB behaviour for the pure-GNSS path.
+    """
     trace(3, 'udbias  : tt=%.3f ns=%d\n' % (nav.tt, len(iu)))
     
     # cycle slip detection from receiver flags
@@ -895,24 +903,28 @@ def udbias(nav, obsb, obsr, iu, ir):
         # correct phase-bias offset to ensure phase-code coherency
         offset = offset / namb if namb > 0 else 0
         trace(4, 'phase-code coherency adjust=%.2f, n=%d\n' % (offset, namb))
-        ib1 = IB(1, f, nav.na)  # state offset for first sat
-        # add offsest to non-zero states
-        ix = np.where(nav.x[ib1:] != 0)[0]
-        nav.x[ix+ib1] += offset
+        if not great_policy:
+            ib1 = IB(1, f, nav.na)  # state offset for first sat
+            # add offsest to non-zero states
+            ix = np.where(nav.x[ib1:] != 0)[0]
+            nav.x[ix+ib1] += offset
         
         # find sats that need to be reset
         for i in range(ns):
             j = IB(sat[i], f, nav.na)
             if bias[i] == 0.0 or nav.x[j] != 0.0:
                 continue
-            # set initial states of phase-bias
-            freq = sat2freq(sat[i], f, nav)
-            sigma_i = ambiguity_sigma_cycles(nav, sat[i], f)
-            initx(nav, bias[i], sigma_i**2, j)
+            if not great_policy:
+                # set initial states of phase-bias (RTKLIB legacy)
+                freq = sat2freq(sat[i], f, nav)
+                sigma_i = ambiguity_sigma_cycles(nav, sat[i], f)
+                initx(nav, bias[i], sigma_i**2, j)
+                trace(3,"     sat=%3d, F=%d: init phase=%.3f\n" % (sat[i],f+1, bias[i]))
+            # GREAT policy: leave the reset slot at zero.  The TC sync
+            # re-seeds it and the carrier-phase equations estimate the value.
             nav.outc[sat[i]-1,f] = 1  # make equal to others set above
             nav.rejc[sat[i]-1,f] = 0
             nav.lock[sat[i]-1,f] = 0
-            trace(3,"     sat=%3d, F=%d: init phase=%.3f\n" % (sat[i],f+1, bias[i]))
 
 
 def udstate(nav, obsr, obsb, iu, ir, sol):

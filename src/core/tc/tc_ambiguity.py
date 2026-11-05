@@ -65,6 +65,7 @@ class TcAmbiguity:
         self.last_partial = False
         self.last_maxdev = None   # max|浮点值 − 整数| [周]
         self.last_maxsig = None   # max sqrt(diag(Q)) [周]
+        self.last_reject_reason = None
 
     # ===== 锁定/共视历元统计 =====
     def update_lock(self, sats) -> None:
@@ -102,6 +103,10 @@ class TcAmbiguity:
         n = len(x)
         self.last_fixed_mask = np.zeros(n, dtype=bool)
         self.last_partial = False
+        self.last_maxdev = None
+        self.last_maxsig = None
+        self.last_n_candidate = 0
+        self.last_reject_reason = "no_candidate"
         if n == 0:
             return np.array([]), 0.0, False
         if posvar > self.thresar_var:
@@ -131,52 +136,54 @@ class TcAmbiguity:
         if len(idx) < self.min_amb:
             return np.array([]), 0.0, False
 
-        y = x[idx]
-        Q = P[np.ix_(idx, idx)]
+        y_all = x[idx]
+        Q_all = P[np.ix_(idx, idx)]
+        # GREAT bdeci / _selectAmb: 逐候选整数性判决, 先淘汰不合格候选,
+        # 再对合格子集做 LAMBDA。原实现在 LAMBDA 之后用全集 max 一票否决,
+        # 少数未收敛候选会拖垮整个历元; 诊断显示 maxdev p50≈0.34 周, 但
+        # 每历元仍有多个 |dev|<=0.15 的健康候选被一并丢弃。
+        dev_i = np.abs(y_all - np.round(y_all))
+        sig_i = np.sqrt(np.maximum(np.diag(Q_all), 0.0))
+        self.last_maxdev = float(np.max(dev_i)) if len(dev_i) else None
+        self.last_maxsig = float(np.max(sig_i)) if len(sig_i) else None
+        sub = np.nonzero((dev_i <= self.maxdev) & (sig_i <= self.maxsig))[0]
+        if len(sub) < self.min_amb:
+            self.last_reject_reason = "integer_gate"
+            return np.array([]), 0.0, False
+
+        y = y_all[sub]
+        Q = Q_all[np.ix_(sub, sub)]
         ratio, afix = self._search(y, Q)
         ok = ratio >= self.thresar
-        # GREAT widelane/narrowlane_decision: 整数性判决
-        # (max|浮点−整数| <= maxdev 周, sigma <= maxsig 周), 防止 false fix
-        if ok and afix is not None:
-            dev = float(np.max(np.abs(y - afix[:, 0])))
-            sig = float(np.max(np.sqrt(np.diag(Q))))
-            self.last_maxdev, self.last_maxsig = dev, sig
-            if dev > self.maxdev or sig > self.maxsig:
-                ok = False
 
-        # 部分固定 (GREAT part_fix): 逐个剔除「锁定不足 / 方差最大」的候选后重试
+        # 部分固定: 在已筛选的合格子集内再剔除 σ 最大的候选后重搜
+        # (GREAT _ambSolve 的简化版; 不再对全集施加 max 判决)
         if not ok and self.part_fix:
-            keep = np.ones(len(idx), dtype=bool)
-            while int(keep.sum()) > max(self.part_min_amb, 1):
-                drop = self._worst_index(y, Q, keep, sat_pairs, idx)
-                if drop is None:
+            local = list(range(len(sub)))
+            while len(local) > max(self.part_min_amb, 1):
+                worst = int(np.argmax(sig_i[sub][local]))
+                local.pop(worst)
+                if len(local) < self.part_min_amb:
                     break
-                keep[drop] = False
-                if int(keep.sum()) < self.part_min_amb:
-                    break
-                sub = np.nonzero(keep)[0]
-                y_sub = y[sub]
-                Q_sub = Q[np.ix_(sub, sub)]
-                ratio_sub, afix_sub = self._search(y_sub, Q_sub)
-                ok_sub = ratio_sub >= self.thresar
-                if ok_sub and afix_sub is not None:
-                    dev_sub = float(np.max(np.abs(y_sub - afix_sub[:, 0])))
-                    sig_sub = float(np.max(np.sqrt(np.diag(Q_sub))))
-                    self.last_maxdev, self.last_maxsig = dev_sub, sig_sub
-                    ok_sub = dev_sub <= self.maxdev and sig_sub <= self.maxsig
-                if ok_sub:
-                    ratio, afix, idx, ok = ratio_sub, afix_sub, idx[sub], True
+                y_t = y[local]
+                Q_t = Q[np.ix_(local, local)]
+                ratio_t, afix_t = self._search(y_t, Q_t)
+                if ratio_t >= self.thresar and afix_t is not None:
+                    sub, y, Q = sub[local], y_t, Q_t
+                    ratio, afix, ok = ratio_t, afix_t, True
                     self.last_partial = True
                     break
 
         if not ok:
+            self.last_reject_reason = "ratio_below_threshold"
             return np.array([]), float(ratio), False
 
+        self.last_reject_reason = "fixed"
         fixed_subset = np.asarray(afix[:, 0], dtype=np.float64)
         fixed = np.full(n, np.nan)
-        fixed[idx] = fixed_subset
+        fixed[idx[sub]] = fixed_subset
         mask = np.zeros(n, dtype=bool)
-        mask[idx] = True
+        mask[idx[sub]] = True
         self.last_fixed_mask = mask
 
         # fix-and-hold: 仅在同一固定集合连续出现时累计
@@ -190,6 +197,20 @@ class TcAmbiguity:
             self._last_fixed = signature
             self._hold_count = 1
         return fixed, float(ratio), True
+
+    def widelane_ok(self, n1, n2, q11, q22, q12):
+        """Check that the widelane combination N1 - N2 is near an integer.
+
+        Widelane has a ~0.86 m beat wavelength, so it is far less sensitive to
+        the residual height bias that makes the narrowlane (L1) integer land on
+        a wrong branch.  A satellite pair failing this gate is excluded from
+        the narrowlane fix.
+        """
+        n_wl = float(n1) - float(n2)
+        q_wl = float(q11) + float(q22) - 2.0 * float(q12)
+        dev = abs(n_wl - round(n_wl))
+        sig = float(np.sqrt(max(q_wl, 0.0)))
+        return (dev <= self.maxdev and sig <= self.maxsig), dev, sig
 
     def _search(self, y: np.ndarray, Q: np.ndarray):
         """LAMBDA 搜索, 返回 (ratio, afix)。失败返回 (0.0, None)。"""

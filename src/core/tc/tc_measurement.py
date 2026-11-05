@@ -106,6 +106,10 @@ def sync_tc_ambiguities_with_rtklib(nav, obsb, obsr, iu, ir, estimator,
     #    清零逻辑被自身回写值 defeat, 僵尸永生 (issue/8-22 第12节)。
     effective = estimator.effective_x()
     ptc_diag = np.diag(estimator.P)
+    # 初始模糊度方差由 sig_n0 (m)/波长换算, 可达 ~2.5e4 cycle²。把上限
+    # 放宽到 1e6 会让几乎所有槽位参与 360×360 的协方差拷贝 (实测运行
+    # 3.3 min -> 32.7 min), 且 AR 候选的 |dev|/σ 反而变大 (0.30->0.49、
+    # 0.15->0.44 周), 因此保留 5e3 上限, 不采用该分支。
     healthy = {tc_i for _, _, tc_i, _ in amb_pairs
                if 1e-9 < ptc_diag[tc_i] < 5.0e3}
     for _, _, tc_idx, rtk_idx in amb_pairs:
@@ -123,7 +127,9 @@ def sync_tc_ambiguities_with_rtklib(nav, obsb, obsr, iu, ir, estimator,
         nav.tt = timediff(obsr.t, previous_obs_t)
     else:
         nav.tt = 0.0
-    udbias(nav, obsb, obsr, iu, ir)
+    great_policy = bool((getattr(estimator, "_tc_config", None) or {}).get(
+        "tc", {}).get("great_ambiguity_policy", False))
+    udbias(nav, obsb, obsr, iu, ir, great_policy=great_policy)
 
     # 3. rtklib -> TC.  ``udbias`` may have reset the state to 0 (cycle slip /
     #    outage), in which case the TC slot is cleared and re-seeded from

@@ -237,6 +237,35 @@ class TcIntegration:
         self._spp_fallback_enabled = bool(tc_cfg.get("spp_fallback_enable", True))
         self._auto_recovery_enabled = bool(tc_cfg.get("auto_recovery", True))
         self._velocity_guard_enabled = bool(tc_cfg.get("velocity_guard_enable", True))
+        # Stage A: run AR after a successful measurement update and use the
+        # posterior TC state/covariance (GREAT resolves on filter-updated data).
+        self._ar_after_update = bool(tc_cfg.get("ar_after_update", False))
+        # Stage C: optional widelane consistency gate before the narrowlane fix.
+        self._tcar_mode = str(tc_cfg.get("tcar_mode", "off")).lower()
+        # Optional diagnostic logs: per-row measurement residuals and AR verdicts.
+        # Pure observation-only writers; they never touch the filter state.
+        self._residual_fp = self._ar_fp = None
+        self._residual_writer = self._ar_writer = None
+        residual_path = str(tc_cfg.get("residual_log_path", "") or "")
+        ar_path = str(tc_cfg.get("ar_log_path", "") or "")
+        if residual_path:
+            p = Path(residual_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            self._residual_fp = p.open("w", newline="", encoding="utf-8")
+            self._residual_writer = csv.writer(self._residual_fp)
+            self._residual_writer.writerow([
+                "sow", "status", "row", "pair", "v_prior", "postfit",
+                "r_diag", "qv_diag", "normalized", "sigma_limit",
+                "over_limit", "excluded_by_retry"])
+        if ar_path:
+            p = Path(ar_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            self._ar_fp = p.open("w", newline="", encoding="utf-8")
+            self._ar_writer = csv.writer(self._ar_fp)
+            self._ar_writer.writerow([
+                "sow", "nb", "n_candidates", "ratio", "maxdev", "maxsig",
+                "posvar", "decision", "fixed_rows", "partial",
+                "ref_id", "ref_frq", "frac_devs", "dd_sats"])
         # 上一 GNSS 历元时刻 (gtime_t), 供 udbias 计算历元间隔 (随机游走/失锁计时)
         self._prev_obs_t = None
         # Optional, explicit-only measurement boundary diagnostics.  Keeping
@@ -286,6 +315,62 @@ class TcIntegration:
             return builder_cls(self._cfg, trace_sink=self._measurement_trace_sink)
         return builder_cls(self._cfg)
 
+    def _write_residual_log(self, t_gnss, v, H, R, postfit, info, status):
+        """Record per-row prior/post-fit residuals and the gate verdict."""
+        writer = self._residual_writer
+        if writer is None:
+            return
+        try:
+            qv = np.diag(np.asarray(H) @ self._est.P @ np.asarray(H).T
+                         + np.asarray(R))
+        except (ValueError, TypeError):
+            qv = np.diag(np.asarray(R))
+        v = np.asarray(v, dtype=float).reshape(-1)
+        p = np.asarray(postfit, dtype=float).reshape(-1)
+        r_diag = np.diag(np.asarray(R))
+        n = min(len(v), len(p), len(qv))
+        info = info if isinstance(info, dict) else {}
+        excluded = {int(i) for i in info.get("excluded_rows", ())}
+        pairs = info.get("pairs", ())
+        _week, sow = unix_to_gpst(t_gnss)
+        for i in range(n):
+            q = float(qv[i])
+            r = float(r_diag[i]) if i < len(r_diag) else float("nan")
+            norm = abs(float(p[i])) / np.sqrt(q) if q > 0 else float("nan")
+            pair = str(pairs[i]) if i < len(pairs) else ""
+            writer.writerow([
+                f"{sow:.3f}", status, i, pair, f"{v[i]:.4f}", f"{p[i]:.4f}",
+                f"{r:.6g}", f"{q:.6g}", f"{norm:.3f}", 4.0,
+                bool(norm > 4.0), i in excluded])
+        self._residual_fp.flush()
+
+    def _write_ar_log(self, t_gnss, nb, ratio, posvar, ok, fixed_dd,
+                      ref_sat=None, ref_frq=None, y_dd=None, dds=None):
+        """Record the per-epoch ambiguity-resolution verdict."""
+        writer = self._ar_writer
+        if writer is None:
+            return
+        from src.core.gnss.rtklib.rtkcmn import sat2id
+        amb = self._ambiguity
+        _week, sow = unix_to_gpst(t_gnss)
+        dev = getattr(amb, "last_maxdev", None)
+        sig = getattr(amb, "last_maxsig", None)
+        fixed_rows = int(np.count_nonzero(np.isfinite(fixed_dd))) if ok else 0
+        decision = ("fixed" if ok else
+                    str(getattr(amb, "last_reject_reason", None) or "no_search"))
+        writer.writerow([
+            f"{sow:.3f}", int(nb), int(getattr(amb, "last_n_candidate", 0)),
+            f"{float(ratio):.3f}", "" if dev is None else f"{float(dev):.4f}",
+            "" if sig is None else f"{float(sig):.4f}", f"{float(posvar):.4f}",
+            decision, fixed_rows, bool(getattr(amb, "last_partial", False)),
+            "" if ref_sat is None else sat2id(ref_sat),
+            "" if ref_frq is None else int(ref_frq),
+            "" if y_dd is None else ";".join(
+                f"{float(v) - round(float(v)):+.3f}" for v in y_dd),
+            "" if dds is None else ";".join(
+                sat2id(int(ks)) for ks, _kf, _o in dds)])
+        self._ar_fp.flush()
+
     def close(self) -> None:
         """Close optional diagnostic output without affecting the filter."""
         self._flush_pending_init_propagation_trace(
@@ -299,6 +384,14 @@ class TcIntegration:
                 logger.warning("TC matrix diagnostics close failed: %s", exc)
             finally:
                 self._matrix_diagnostics = None
+        for fp in (self._residual_fp, self._ar_fp):
+            if fp is not None:
+                try:
+                    fp.close()
+                except OSError:
+                    pass
+        self._residual_fp = self._ar_fp = None
+        self._residual_writer = self._ar_writer = None
 
     def _disable_matrix_diagnostics(self, exc: Exception) -> None:
         logger.warning("TC matrix diagnostics disabled after write failure: %s", exc)
@@ -1894,9 +1987,10 @@ class TcIntegration:
         # ignav 仅用 chi-square 检验残差 (valsol), 无 NIS/SPP 一致性检验
         # false fix 通过正确协方差矩阵和模糊度管理预防, 而非事后拒绝
 
-        # RTK 模糊度管理
-        if self._ambiguity_enabled(mode, si.has_ambiguity()):
-            self._handle_ambiguity(info, obsr, nav)
+        # RTK 模糊度管理 (legacy: before the measurement update)
+        if (self._ambiguity_enabled(mode, si.has_ambiguity())
+                and not self._ar_after_update):
+            self._handle_ambiguity(info, obsr, nav, t_gnss)
 
         # 记录量测更新前位置 (用于跳变检测)
         pre_update_pos = self._est.state.pos_e.copy()
@@ -1975,6 +2069,9 @@ class TcIntegration:
             # solution fails validation.  A coarse SPP feedback here would
             # overwrite it with a 20-30 m position correction and defeat the
             # post-fit gate.
+            self._write_residual_log(
+                t_gnss, v, H, R, np.asarray(v) - H @ pre_x, info,
+                "rejected_gate")
             self._on_meas_failure(obsr, obsb, nav, t_gnss)
             self._emit_final_measurement_trace(
                 trace_builder, status="rejected_gate", accepted=False,
@@ -2090,6 +2187,15 @@ class TcIntegration:
             "k_ba_norm": float(k_ba_norm),
             "ref_sats": update_info.get("ref_sats", []),
         }
+        self._write_residual_log(
+            t_gnss, used_v, used_H, used_R, postfit, update_info, "accepted")
+        if (self._ar_after_update
+                and self._ambiguity_enabled(mode, si.has_ambiguity())):
+            # GREAT resolves ambiguity after the filter update, on the
+            # posterior state/covariance, so the fixed integer benefits from
+            # the current epoch's phase observations.
+            self._handle_ambiguity(info, obsr, nav, t_gnss,
+                                   use_tc_posterior=True)
         self._degrade.on_success(self._est)
         self.last_qins = 3  # TC 量测更新完成
         self._meas_count += 1
@@ -2520,7 +2626,48 @@ class TcIntegration:
             f"reset to mode={self._degrade.initial_mode}")
         return True
 
-    def _handle_ambiguity(self, info: dict, obsr, nav) -> None:
+    def _filter_widelane(self, healthy, x_src, P_src, idx_of):
+        """Exclude satellite pairs whose L1-L2 combination is not integer.
+
+        The widelane beat wavelength (~0.86 m) is much less affected by the
+        height-dependent residual that makes the narrowlane integer land on a
+        wrong branch, so a failing pair must stay float.
+        """
+        def _q(a, fa, b, fb):
+            ia, ib = idx_of(a, fa), idx_of(b, fb)
+            return float(P_src[ia, ib])
+
+        def _dd(a, fa, b, fb):
+            ia, ib = idx_of(a, fa), idx_of(b, fb)
+            return float(x_src[ia] - x_src[ib])
+
+        checked = {}
+        keep = []
+        for p in healthy:
+            a, b, frq = int(p[0]), int(p[1]), int(p[2])
+            key = (min(a, b), max(a, b))
+            if frq != 0:
+                if checked.get(key, True):
+                    keep.append(p)
+                continue
+            if key in checked:
+                if checked[key]:
+                    keep.append(p)
+                continue
+            x0 = _dd(a, 0, b, 0)
+            x1 = _dd(a, 1, b, 1)
+            q11 = _q(a, 0, a, 0) + _q(b, 0, b, 0) - 2.0 * _q(a, 0, b, 0)
+            q22 = _q(a, 1, a, 1) + _q(b, 1, b, 1) - 2.0 * _q(a, 1, b, 1)
+            q12 = (_q(a, 0, a, 1) - _q(a, 0, b, 1)
+                   - _q(b, 0, a, 1) + _q(b, 0, b, 1))
+            ok, _dev, _sig = self._ambiguity.widelane_ok(x0, x1, q11, q22, q12)
+            checked[key] = bool(ok)
+            if ok:
+                keep.append(p)
+        return keep
+
+    def _handle_ambiguity(self, info: dict, obsr, nav, t_gnss=None,
+                          use_tc_posterior=False) -> None:
         """RTK 模糊度固定 (LAMBDA, 仅有效星) + ignav 风格 holdamb。
 
         1. 有效星筛选: 仅取本历元相位 DD 实际使用的模糊度槽位
@@ -2556,64 +2703,89 @@ class TcIntegration:
         def _nav_ib(sat: int, freq: int) -> int:
             return nav.na + uGNSS.MAXSAT * freq + sat - 1
 
-        P_nav_diag = np.diag(nav.P)
+        if use_tc_posterior:
+            # GREAT resolves ambiguity on the filter-updated state and its
+            # posterior covariance, not on the rtklib-side prior.
+            x_src = self._est.effective_x()
+            P_src = self._est.P
+            idx_of = si.amb_idx
+        else:
+            x_src = nav.x
+            P_src = nav.P
+            idx_of = _nav_ib
+        P_src_diag = np.diag(P_src)
         healthy = []
         seen_sat = set()
         for p in phase_pairs_all:
             frq = p[2]
             ok_var = all(
-                1e-6 < P_nav_diag[_nav_ib(s, frq)] < 5.0e3 for s in (p[0], p[1])
+                1e-6 < P_src_diag[idx_of(s, frq)] < 5.0e3 for s in (p[0], p[1])
             )
             if ok_var:
                 healthy.append(p)
                 seen_sat.update((p[0], p[1]))
+        if self._tcar_mode == "wl_gate" and int(getattr(si, "nf", 1)) >= 2:
+            healthy = self._filter_widelane(healthy, x_src, P_src, idx_of)
+            if len(healthy) < 2:
+                self._amb_fixed = False
+                return
         if len(healthy) < 2 or len(seen_sat) < 3:
             self._amb_fixed = False
             return
 
-        # 基准星 = 出现最多的 DD 首元
-        cnt = {}
+        from src.core.gnss.rtklib.rtkcmn import sat2id
+        # 按 (星座, 频点) 分组选参考星, 对齐 rtklib ddidx / GREAT 的多组 DD。
+        # 原实现只取一个全局参考星 + 一个频点: 四系统双频下 86% 历元的 AR
+        # 候选集退化成单一 BDS 组 (见 ar_log.csv), ratio 恒 ~1.2 且其余系统
+        # 的模糊度完全不参与固定。
+        groups = {}
         for p in healthy:
-            cnt[p[0]] = cnt.get(p[0], 0) + 1
-        ref_sat = max(cnt, key=cnt.get)
-        ref_frq = next(p[2] for p in healthy if p[0] == ref_sat)
-
-        # DD 定义统一为 y = N_ref − N_j (与下方 Q_dd 的协方差定义一致)。
-        # 参考星出现在两位时方向不同, 但 DD 值本身不随方向变号——原先按
-        # sign 变号会与 Q_dd 不一致并产生错误整数 (实测 +2.2 m 高程常偏)。
-        dds = []  # (j_sat, j_frq, orientation): +1=参考星在首位, -1=在第二位
-        for p in healthy:
-            if p[0] == ref_sat and p[2] == ref_frq:
-                dds.append((p[1], p[2], 1.0))
-            elif p[1] == ref_sat and p[2] == ref_frq:
-                dds.append((p[0], p[2], -1.0))
+            key = (sat2id(p[0])[0], p[2])
+            groups.setdefault(key, []).append(p)
+        dds = []       # (j_sat, j_frq, orientation)
+        dd_refs = []   # 每个 DD 所属的 (ref_sat, ref_frq)
+        for (_sys, frq), grp in groups.items():
+            sats = sorted({s for p in grp for s in (p[0], p[1])})
+            if len(sats) < 3:
+                continue
+            ref_sat = collections.Counter(p[0] for p in grp).most_common(1)[0][0]
+            for j in sats:
+                if j != ref_sat:
+                    dds.append((j, frq, 1.0))
+                    dd_refs.append((ref_sat, frq))
         nb = len(dds)
-        if nb <= 0:
+        if nb < 2:
             self._amb_fixed = False
             return
+        ref_sat, ref_frq = dd_refs[0]
 
-        r_i = _nav_ib(ref_sat, ref_frq)
-        nb = len(dds)
+        # y = N_ref(本组) − N_j; Q[k,m] 用各自参考星的交叉协方差,
+        # 使不同 (星座, 频点) 的 DD 能进入同一次 LAMBDA。
         y_dd = np.zeros(nb)
         Q_dd = np.zeros((nb, nb))
         for k, (ks, kf, _orient) in enumerate(dds):
-            ki = _nav_ib(ks, kf)
-            y_dd[k] = nav.x[r_i] - nav.x[ki]
-            # Q[k,m] = Var(N_r − N_k 与 N_r − N_m 的协方差)
-            #        = Q[r,r] − Q[r,m'] − Q[k',r] + Q[k',m']
-            for m, (ms, mf, mg) in enumerate(dds):
-                mi = _nav_ib(ms, mf)
-                Q_dd[k, m] = (nav.P[r_i, r_i] - nav.P[r_i, mi]
-                              - nav.P[ki, r_i] + nav.P[ki, mi])
+            rs, rf = dd_refs[k]
+            ri, ki = idx_of(rs, rf), idx_of(ks, kf)
+            y_dd[k] = x_src[ri] - x_src[ki]
+            for m, (ms, mf, _o2) in enumerate(dds):
+                rms, rmf = dd_refs[m]
+                rj, mi = idx_of(rms, rmf), idx_of(ms, mf)
+                Q_dd[k, m] = (P_src[ri, rj] - P_src[ri, mi]
+                              - P_src[ki, rj] + P_src[ki, mi])
 
         # 卫星连续参与历元数 (GREAT _lock_epo_num): 本历元未出现的卫星清零
         self._ambiguity.update_lock(seen_sat)
 
         posvar = float(np.mean(np.diag(
             self._est.P[si.pos:si.pos + 3, si.pos:si.pos + 3])))
-        sat_pairs = [(ref_sat, js) for (js, _jf, _sg) in dds]
+        sat_pairs = [(dd_refs[k][0], js)
+                     for k, (js, _jf, _sg) in enumerate(dds)]
         fixed_dd, ratio, ok = self._ambiguity.try_fix(
             y_dd, Q_dd, posvar, sat_pairs=sat_pairs)
+        if t_gnss is not None:
+            self._write_ar_log(t_gnss, nb, ratio, posvar, ok, fixed_dd,
+                               ref_sat=ref_sat, ref_frq=ref_frq,
+                               y_dd=y_dd, dds=dds)
         if not ok:
             self._amb_fixed = False
             logger.debug(
@@ -2624,12 +2796,12 @@ class TcIntegration:
 
         # restamb 写回: 基准星保持浮点; 其余 = 基准浮点值 − DD 整数 (TC+nav 双写)
         # 部分固定时未通过的分量为 NaN, 保持浮点不写回
-        n_ref = float(nav.x[r_i])
         fixed_slots = []
         for k, (js, jf, _orient) in enumerate(dds):
             if not np.isfinite(fixed_dd[k]):
                 continue
-            new_n = n_ref - fixed_dd[k]
+            rs, rf = dd_refs[k]
+            new_n = float(x_src[idx_of(rs, rf)]) - fixed_dd[k]
             tc_idx = si.amb_idx(js, jf)
             compact = tc_idx - si.amb_start
             self._est._N_stored[compact] = new_n
