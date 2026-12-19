@@ -47,8 +47,17 @@ class InputTextReader:
             raise ValueError(f"{self.path}: line {self.line_number}: {error}") from error
 
 
+SUPPORTED_RINEX3_MIN_VERSION = 3.00
+
+
 def validate_rinex_header(path, kind):
-    """Return the supported RINEX 3 version; fail with the original filename."""
+    """Return the supported RINEX 3 version; fail with the original filename.
+
+    RINEX 3.00/3.01/3.02 share the same OBS/NAV record layout; version-specific
+    handling (e.g. BDS observation-code band normalization) lives in
+    ``gnutlib.rinexo3.fix_band``.  Keep the lower bound at 3.00 so that phone
+    observations written by CONVBIN as RINEX 3.01 can be read directly.
+    """
     with InputTextReader(path) as stream:
         first = stream.readline()
         if first[60:80].strip() != "RINEX VERSION / TYPE":
@@ -57,10 +66,11 @@ def validate_rinex_header(path, kind):
             version = float(first[:9])
         except ValueError as exc:
             raise ValueError(f"{path}: line 1: invalid RINEX version {first[:9]!r}") from exc
-        if not math.isfinite(version) or not 3.02 <= version < 4.0:
+        if not math.isfinite(version) or not SUPPORTED_RINEX3_MIN_VERSION <= version < 4.0:
             raise ValueError(
                 f"{path}: unsupported RINEX version {version:.2f}; "
-                "this reader supports RINEX 3.02 <= version < 4.00. "
+                f"this reader supports RINEX {SUPPORTED_RINEX3_MIN_VERSION:.2f} "
+                "<= version < 4.00. "
                 "Convert the input to a supported RINEX 3 format."
             )
         if first[20:21] != kind:

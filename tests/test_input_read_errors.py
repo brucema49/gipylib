@@ -29,7 +29,8 @@ def rinex_header(version, kind="O", end=True):
     return text
 
 
-@pytest.mark.parametrize("version", [2.11, 3.01, 4.00])
+# 3.01 已被支持（见 tests/test_rinex_301.py），此处只保留确实不支持的版本
+@pytest.mark.parametrize("version", [2.11, 2.12, 4.00])
 @pytest.mark.parametrize("kind", ["O", "N"])
 def test_decoder_rejects_unsupported_version_with_filename(tmp_path, version, kind):
     path = tmp_path / "unsupported.rnx"
@@ -150,7 +151,7 @@ def run_cli(tmp_path, config):
 def test_cli_rejects_old_rinex_before_opening_output(tmp_path):
     obs = tmp_path / "rover.obs"
     nav = tmp_path / "nav.rnx"
-    obs.write_text(rinex_header(3.01))
+    obs.write_text(rinex_header(2.11))
     nav.write_text(rinex_header(3.04, "N"))
     output = tmp_path / "RTK.pos"
     output.write_text("previous result")
@@ -162,7 +163,7 @@ def test_cli_rejects_old_rinex_before_opening_output(tmp_path):
     })
     assert result.returncode != 0
     assert str(obs) in result.stderr
-    assert "3.01" in result.stderr
+    assert "2.11" in result.stderr
     assert output.read_text() == "previous result"
 
 
