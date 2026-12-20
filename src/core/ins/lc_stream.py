@@ -39,6 +39,48 @@ from src.core.time_utils import unix_to_gpst
 logger = logging.getLogger(__name__)
 
 
+def _gnss_updated_at(integration, state) -> bool:
+    """Whether the emitted state is the successful GNSS update boundary."""
+    updated_at = getattr(integration, "last_gnss_update_time", None)
+    timestamp = getattr(state, "timestamp", None)
+    try:
+        return (
+            updated_at is not None and timestamp is not None
+            and math.isclose(float(updated_at), float(timestamp),
+                             rel_tol=0.0, abs_tol=1e-6)
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _step_road_display(stream, integration, state, P, si) -> None:
+    """Run the optional final-display matcher without touching navigation."""
+    try:
+        display = getattr(getattr(integration, "motion", None),
+                          "road_display", None)
+        step = getattr(display, "step", None)
+        if not callable(step):
+            return
+        timestamp = getattr(state, "timestamp", None)
+        try:
+            timestamp = float(timestamp)
+        except (TypeError, ValueError):
+            timestamp = None
+        generation = getattr(state, "generation", None)
+        last_epoch = getattr(stream, "_last_road_display_epoch", None)
+        if (timestamp is not None and last_epoch is not None
+                and generation == last_epoch[0]
+                and math.isclose(timestamp, last_epoch[1],
+                                 rel_tol=0.0, abs_tol=1e-6)):
+            return
+        step(state, P, si,
+             gnss_updated=_gnss_updated_at(integration, state))
+        if timestamp is not None:
+            stream._last_road_display_epoch = (generation, timestamp)
+    except Exception:
+        logger.debug("LC road display skipped", exc_info=True)
+
+
 class LcStream:
     """流式松组合导航：增量喂入 IMU+GNSS，per-IMU 流式输出 RTKLC.rslt。
 
@@ -90,12 +132,21 @@ class LcStream:
             self._matrix_diag_file = path.open("w", encoding="utf-8")
 
     def close(self) -> None:
-        if self._matrix_diag_file is not None:
-            self._matrix_diag_file.close()
-            self._matrix_diag_file = None
-        if self.stat_writer is not None:
-            self.stat_writer.close()
-        self.writer.close()
+        try:
+            integration = getattr(self, "_integ", None)
+            if integration is not None:
+                integration.close()
+        finally:
+            try:
+                if self._matrix_diag_file is not None:
+                    self._matrix_diag_file.close()
+                    self._matrix_diag_file = None
+            finally:
+                try:
+                    if self.stat_writer is not None:
+                        self.stat_writer.close()
+                finally:
+                    self.writer.close()
 
     @property
     def last_gnss_update_time(self) -> float | None:
@@ -215,6 +266,11 @@ class LcStream:
             self._integ.add_odometer(pending_odometer)
             self._pending_odometer = None
         self._last_gnss_update_time = float(gnss.timestamp)
+        setter = getattr(
+            getattr(self._integ, "motion", None),
+            "set_last_gnss_update_time", None)
+        if setter is not None:
+            setter(self._last_gnss_update_time)
         # 初始化用 GNSS 的 quality / num_sv 作为后续 per-IMU 输出的最近 GNSS 元数据
         self._last_q = gnss.quality
         self._last_gnss_ns = gnss.num_sv
@@ -265,6 +321,7 @@ class LcStream:
                 qins=qins, num_sv=self._last_gnss_ns,
             )
         self._write_matrix_diagnostic(state, qins)
+        _step_road_display(self, self._integ, state, P, self._si)
         self._output_count += 1
 
     @staticmethod
@@ -341,6 +398,8 @@ class LcStream:
                 state=self._est.state, P=self._est.P, si=self._si,
                 q=self._last_q, qins=qins, num_sv=self._last_gnss_ns,
             )
+        _step_road_display(
+            self, self._integ, self._est.state, self._est.P, self._si)
         self._output_count += 1
 
     def _write_gnss_only(self, gnss: GnssSolution) -> None:

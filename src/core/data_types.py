@@ -1,9 +1,12 @@
 """GInsStream 核心数据类型定义。"""
 from dataclasses import dataclass, field
-from typing import Optional, List
+from typing import TYPE_CHECKING, Optional, List
 
 import numpy as np
 from src.core.time_utils import unix_to_gpst
+
+if TYPE_CHECKING:
+    from src.core.road.road_types import RoadMeasurement
 
 
 @dataclass(frozen=True)
@@ -199,11 +202,21 @@ class AlignedBlock:
 @dataclass
 class SensorData:
     """传感器数据统一容器（一次只承载一种类型）。"""
-    tag: str                                  # "imu" / "gnss_solution" / "gnss_raw" / "odometer"
+    tag: str                                  # imu / gnss_solution / gnss_raw / odometer / road
     imu: Optional[ImuMeasurement] = None
     gnss_solution: Optional[GnssSolution] = None
     gnss_raw: Optional[tuple] = None          # (obsr, obsb, nav) 原始观测 (TC 模式)
     odometer: Optional[OdometerMeasurement] = None
+    road: Optional["RoadMeasurement"] = None  # 同历元道路观测，允许仅含匹配诊断
+
+    def __post_init__(self) -> None:
+        if self.tag == "road" or self.road is not None:
+            from src.core.road.road_types import RoadMeasurement
+
+            other = (self.imu, self.gnss_solution, self.gnss_raw, self.odometer)
+            if (self.tag != "road" or not isinstance(self.road, RoadMeasurement)
+                    or any(value is not None for value in other)):
+                raise ValueError("road requires exactly one RoadMeasurement payload")
 
 
 @dataclass(frozen=True)

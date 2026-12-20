@@ -9,6 +9,7 @@
 3. 按时间戳交错处理 IMU + GNSS, 运行 LcIntegration
 4. 整数秒输出 LC 状态 (InsState+P → GnssSolution → SolutionWriter)
 """
+import copy
 import logging
 import math
 from typing import List, Optional, Tuple
@@ -25,6 +26,33 @@ from src.core.time_utils import unix_to_gpst
 logger = logging.getLogger(__name__)
 
 _OUTPUT_SEC_TOLERANCE = 0.006  # IMU 时间戳偏移容忍量 (s)
+
+
+def _gnss_updated_at(integration, state) -> bool:
+    updated_at = getattr(integration, "last_gnss_update_time", None)
+    timestamp = getattr(state, "timestamp", None)
+    try:
+        return (
+            updated_at is not None and timestamp is not None
+            and math.isclose(float(updated_at), float(timestamp),
+                             rel_tol=0.0, abs_tol=1e-6)
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _step_road_display(integration, state, P, si, *, gnss_updated=None) -> None:
+    """Run final-display matching at the committed batch output boundary."""
+    try:
+        display = getattr(getattr(integration, "motion", None),
+                          "road_display", None)
+        step = getattr(display, "step", None)
+        if callable(step):
+            if gnss_updated is None:
+                gnss_updated = _gnss_updated_at(integration, state)
+            step(state, P, si, gnss_updated=bool(gnss_updated))
+    except Exception:
+        logger.debug("LC runner road display skipped", exc_info=True)
 
 
 class LcRunner:
@@ -186,6 +214,18 @@ class LcRunner:
         est = LcEstimator(init_state, init_P, self.config)
         integ = LcIntegration(est, self.config)
         si = StateIndex.from_config(self.config)
+        display = getattr(getattr(integ, "motion", None), "road_display", None)
+        display_available = bool(
+            display is not None and callable(getattr(display, "step", None)))
+        display_enabled = bool(
+            display_available
+            and getattr(display, "enabled", True)
+        )
+        if display_available:
+            # The batch runner owns the finalized output order.  Supplying a
+            # callback keeps integration from dispatching a pre-final display
+            # epoch; the runner dispatches once when that epoch is committed.
+            integ._output_callback = lambda *_args: None
 
         # 构建事件列表 (IMU + GNSS, 按时间戳排序)
         # 同时间戳时 GNSS 先于 IMU: GNSS 入队 pending 后, 紧随的 IMU post-advance
@@ -199,31 +239,67 @@ class LcRunner:
         events.sort(key=lambda e: (e[0], 0 if e[1] == "gnss" else 1))
 
         output_count = 0
-        output_buffer: dict = {}
+        pending_key = None
+        pending_solution = None
+        pending_display = None
         last_gnss_ns = 0
 
-        for _, tag, data in events:
-            if tag == "imu":
-                integ.add_imu(data)
-            else:
-                integ.add_gnss(data)
-                last_gnss_ns = data.num_sv
-
-            state = est.state
-            week, sec = unix_to_gpst(state.timestamp)
-            if abs(sec - round(sec)) < _OUTPUT_SEC_TOLERANCE:
-                int_sec = round(sec)
-                key = (week, int_sec)
-                output_buffer[key] = self._state_to_sol(
-                    state, est.P, si, last_gnss_ns)
-
-        for key in sorted(output_buffer.keys()):
-            self.writer.write(output_buffer[key])
+        def flush_pending() -> None:
+            nonlocal output_count, pending_key
+            nonlocal pending_solution, pending_display
+            if pending_solution is None:
+                return
+            self.writer.write(pending_solution)
+            if pending_display is not None:
+                display_state, display_P, gnss_updated = pending_display
+                _step_road_display(
+                    integ, display_state, display_P, si,
+                    gnss_updated=gnss_updated,
+                )
             output_count += 1
+            pending_key = None
+            pending_solution = None
+            pending_display = None
 
-        logger.info(f"LcRunner 输出: {output_count} 历元 "
-                    f"(事件总数={len(events)})")
-        return output_count
+        try:
+            for _, tag, data in events:
+                if tag == "imu":
+                    integ.add_imu(data)
+                else:
+                    integ.add_gnss(data)
+                    last_gnss_ns = data.num_sv
+
+                state = est.state
+                week, sec = unix_to_gpst(state.timestamp)
+                if abs(sec - round(sec)) < _OUTPUT_SEC_TOLERANCE:
+                    int_sec = round(sec)
+                    key = (week, int_sec)
+                    if pending_key is not None and key != pending_key:
+                        flush_pending()
+                    pending_key = key
+                    pending_solution = self._state_to_sol(
+                        state, est.P, si, last_gnss_ns)
+                    pending_display = None
+                    if display_enabled:
+                        try:
+                            pending_display = (
+                                copy.deepcopy(state),
+                                np.array(est.P, dtype=np.float64, copy=True),
+                                _gnss_updated_at(integ, state),
+                            )
+                        except Exception:
+                            logger.debug(
+                                "LC display snapshot copy skipped",
+                                exc_info=True,
+                            )
+
+            flush_pending()
+
+            logger.info(f"LcRunner 输出: {output_count} 历元 "
+                        f"(事件总数={len(events)})")
+            return output_count
+        finally:
+            integ.close()
 
     @staticmethod
     def _state_to_sol(state: InsState, P: np.ndarray, si: StateIndex,

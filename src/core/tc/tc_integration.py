@@ -210,6 +210,7 @@ class TcIntegration:
         self._initialized = False
         self._last_gnss_t: float = 0.0
         self.last_gnss_update_time: float | None = None
+        self._last_gnss_update_accepted = False
         self._last_q: int = 5       # 最近 GNSS quality (初值 5=SPP)
         self._last_ns: int = 0      # 最近 num_sv
         self._writer = None
@@ -373,25 +374,34 @@ class TcIntegration:
 
     def close(self) -> None:
         """Close optional diagnostic output without affecting the filter."""
-        self._flush_pending_init_propagation_trace(
-            first_gnss_observed=self._init_propagation_trace_first_gnss_sow
-            is not None
-        )
-        if self._matrix_diagnostics is not None:
+        try:
+            self._flush_pending_init_propagation_trace(
+                first_gnss_observed=self._init_propagation_trace_first_gnss_sow
+                is not None
+            )
+        finally:
             try:
-                self._matrix_diagnostics.close()
-            except OSError as exc:
-                logger.warning("TC matrix diagnostics close failed: %s", exc)
+                if self._matrix_diagnostics is not None:
+                    try:
+                        self._matrix_diagnostics.close()
+                    except OSError as exc:
+                        logger.warning("TC matrix diagnostics close failed: %s", exc)
+                    finally:
+                        self._matrix_diagnostics = None
             finally:
-                self._matrix_diagnostics = None
-        for fp in (self._residual_fp, self._ar_fp):
-            if fp is not None:
                 try:
-                    fp.close()
-                except OSError:
-                    pass
-        self._residual_fp = self._ar_fp = None
-        self._residual_writer = self._ar_writer = None
+                    for fp in (self._residual_fp, self._ar_fp):
+                        if fp is not None:
+                            try:
+                                fp.close()
+                            except OSError:
+                                pass
+                    self._residual_fp = self._ar_fp = None
+                    self._residual_writer = self._ar_writer = None
+                finally:
+                    motion = getattr(self, "motion", None)
+                    if motion is not None:
+                        motion.close()
 
     def _disable_matrix_diagnostics(self, exc: Exception) -> None:
         logger.warning("TC matrix diagnostics disabled after write failure: %s", exc)
@@ -989,6 +999,29 @@ class TcIntegration:
             self._output_callback(self._est.state, self._est.P, qins)
         elif self._writer is not None:
             self._write_state(qins)
+        if self._output_callback is None:
+            self._step_road_display(
+                gnss_updated=bool(getattr(
+                    self, "_last_gnss_update_accepted", False)))
+        self._last_gnss_update_accepted = False
+
+    def _step_road_display(self, *, gnss_updated: bool) -> None:
+        """Run the read-only final-state matcher after output publication."""
+        display = getattr(getattr(self, "motion", None), "road_display", None)
+        if display is None or getattr(self, "_est", None) is None:
+            return
+        step = getattr(display, "step", None)
+        if step is None:
+            return
+        try:
+            step(
+                self._est.state,
+                self._est.P,
+                getattr(self._est, "si", None),
+                gnss_updated=bool(gnss_updated),
+            )
+        except Exception as exc:
+            logger.warning("TC road display step skipped: %s", exc)
 
     @staticmethod
     def _build_rtk_retry_groups(info: dict, n_rows: int):
@@ -1085,6 +1118,8 @@ class TcIntegration:
             if self._init_obs and imu.timestamp >= self._init_obs[-1][3]:
                 self._try_init()
             return
+
+        self._last_gnss_update_accepted = False
 
         # Run the diagnostic copy before the normal IMU route.  The original
         # payload is passed unchanged; the main estimator remains untouched by
@@ -1770,6 +1805,11 @@ class TcIntegration:
         self._last_ns = ns
         self._last_gnss_t = init_state.timestamp
         self.last_gnss_update_time = float(t_gnss)
+        setter = getattr(
+            getattr(self, "motion", None),
+            "set_last_gnss_update_time", None)
+        if setter is not None:
+            setter(self.last_gnss_update_time)
 
         if self._initialization_input_trace_sink is not None:
             self._emit_initialization_input_trace(
@@ -1889,6 +1929,7 @@ class TcIntegration:
         # requested pre-GNSS window; subsequent propagation is not.  Flipping
         # this flag here preserves the existing measurement ordering.
         self._init_propagation_trace_active = False
+        self._last_gnss_update_accepted = False
         si = self._est.si
         # 重置钟差为白噪声模型 (必须在 effective_x/build 之前)
         # 这样 innovation 用 clk=0 计算, KF 每历元独立估计钟差,
@@ -1919,7 +1960,12 @@ class TcIntegration:
                     self._est.state, obsr, nav, si, x=x, obsb=obsb)
         except Exception as e:
             logger.warning(f"TC meas build 异常 (mode={mode}): {e}")
+            previous_mode = self._degrade.current_mode
             self._degrade.on_fail(self._est, "build_error")
+            if self._degrade.current_mode != previous_mode:
+                reset = getattr(getattr(self, "motion", None), "reset", None)
+                if reset is not None:
+                    reset("tc_mode_switch")
             return
         finally:
             if defer_trace:
@@ -1935,7 +1981,13 @@ class TcIntegration:
                          f"obsr sats={len(obsr.sat)}, obsb sats={len(obsb.sat) if obsb is not None else 0}")
             if (self._spp_fallback_enabled
                     and self._spp_fallback_update(obsr, obsb, nav, t_gnss)):
+                self._last_gnss_update_accepted = True
                 self.last_gnss_update_time = float(t_gnss)
+                setter = getattr(
+                    getattr(self, "motion", None),
+                    "set_last_gnss_update_time", None)
+                if setter is not None:
+                    setter(self.last_gnss_update_time)
                 self._emit_final_measurement_trace(
                     trace_builder, status="rejected_gate", accepted=False,
                 )
@@ -1967,7 +2019,13 @@ class TcIntegration:
                          f"obsr={len(obsr.sat)}, obsb={len(obsb.sat) if obsb is not None else 0}")
             if (self._spp_fallback_enabled
                     and self._spp_fallback_update(obsr, obsb, nav, t_gnss)):
+                self._last_gnss_update_accepted = True
                 self.last_gnss_update_time = float(t_gnss)
+                setter = getattr(
+                    getattr(self, "motion", None),
+                    "set_last_gnss_update_time", None)
+                if setter is not None:
+                    setter(self.last_gnss_update_time)
                 self._emit_final_measurement_trace(
                     trace_builder, status="rejected_gate", accepted=False,
                 )
@@ -2196,7 +2254,12 @@ class TcIntegration:
             # the current epoch's phase observations.
             self._handle_ambiguity(info, obsr, nav, t_gnss,
                                    use_tc_posterior=True)
+        previous_mode = self._degrade.current_mode
         self._degrade.on_success(self._est)
+        if self._degrade.current_mode != previous_mode:
+            reset = getattr(getattr(self, "motion", None), "reset", None)
+            if reset is not None:
+                reset("tc_mode_switch")
         self.last_qins = 3  # TC 量测更新完成
         self._meas_count += 1
         self._consecutive_failures = 0  # 量测成功, 重置失败计数
@@ -2233,7 +2296,13 @@ class TcIntegration:
                 return
 
         self._last_meas_pos = self._est.state.pos_e.copy()
+        self._last_gnss_update_accepted = True
         self.last_gnss_update_time = float(t_gnss)
+        setter = getattr(
+            getattr(self, "motion", None),
+            "set_last_gnss_update_time", None)
+        if setter is not None:
+            setter(self.last_gnss_update_time)
         self._maybe_align_yaw(t_gnss)
         self._emit_final_measurement_trace(
             trace_builder, status="accepted", accepted=True,
@@ -2610,6 +2679,10 @@ class TcIntegration:
         self._degrade._fail_count = 0
         self._degrade._rebooted = False
 
+        reset_motion = getattr(getattr(self, "motion", None), "reset", None)
+        if reset_motion is not None:
+            reset_motion("tc_recovery")
+
         # 重置量测构造器到初始模式
         self._meas_builder = self._build_measurement_builder()
 
@@ -2861,6 +2934,15 @@ class TcIntegration:
         if applied:
             self._est.feedback()
             self.last_qins = 3  # 约束量测更新完成
+
+        apply_road = getattr(self.motion, "apply_road_constraints", None)
+        road_applied = False
+        if apply_road is not None:
+            road_applied = bool(apply_road(
+                imu, self._est, meas_count=self._meas_count))
+        if road_applied:
+            self._est.feedback()
+            self.last_qins = 3  # 道路约束独立反馈
 
     # ===== 输出 =====
 

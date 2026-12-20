@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import collections
 import logging
+import math
+import time
 
 import numpy as np
 
@@ -46,6 +48,108 @@ logger = logging.getLogger(__name__)
 _ODOMETER_QUEUE_LIMIT = 2000
 
 
+def _road_enabled_requested(config: dict) -> bool:
+    section = (config or {}).get("road")
+    if not isinstance(section, dict):
+        return False
+    value = section.get("enabled", False)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+def _create_road_components(config: dict):
+    """Create the optional road stack without importing it on the old path.
+
+    The map service is owned by the motion manager because LC and TC both
+    consume road observations from the same per-integration lifecycle.  The
+    provider remains a callable adapter, so the matching implementation can
+    change without changing the estimator-facing call site.
+    """
+    from src.core.road.road_config import RoadConfig
+
+    road_config = RoadConfig.from_config(config)
+    if not road_config.enabled:
+        return None
+
+    from src.core.road.road_map_service import RoadMapService
+
+    constraint_enabled = bool(
+        getattr(road_config, "constraint_enable", True)
+        and (getattr(road_config, "heading_enable", True)
+             or getattr(road_config, "lateral_enable", True))
+    )
+    display_enabled = bool(
+        getattr(road_config, "display_match_enable", True))
+    if not (constraint_enabled or display_enabled):
+        return None
+
+    service = RoadMapService(road_config)
+    provider = None
+    generator = None
+    display = None
+    road_constraint_cls = None
+    road_diagnostics_cls = None
+    try:
+        # Local/offline loading is synchronous at this boundary.  Online
+        # prefetch, if configured, remains the map service/provider concern.
+        service.open()
+        if display_enabled:
+            from src.core.road.road_display import RoadDisplayMatcher
+            display = RoadDisplayMatcher(road_config, service)
+
+        if constraint_enabled:
+            from src.core.road.road_constraint import RoadConstraint
+            from src.core.road.road_diagnostics import RoadDiagnostics
+            from src.core.road.road_matcher import RoadMatchProvider
+            from src.stream.factory import SensorFactory
+            road_constraint_cls = RoadConstraint
+            road_diagnostics_cls = RoadDiagnostics
+            provider = RoadMatchProvider(road_config, service)
+            generator = SensorFactory.create_road_generator(
+                config, match_provider=provider)
+            if generator is None:
+                close = getattr(provider, "close", None)
+                if close is not None:
+                    close()
+                provider = None
+                constraint_enabled = False
+
+        if not (constraint_enabled or display is not None):
+            service.close()
+            return None
+
+        return (
+            generator,
+            road_constraint_cls(road_config) if generator is not None else None,
+            road_diagnostics_cls(road_config) if generator is not None else None,
+            provider,
+            service,
+            display,
+        )
+    except Exception:
+        if display is not None:
+            try:
+                display.close()
+            except Exception:
+                logger.debug("road display close failed during setup",
+                             exc_info=True)
+        if provider is not None:
+            try:
+                close = getattr(provider, "close", None)
+                if close is not None:
+                    close()
+            except Exception:
+                logger.debug("road provider close failed during setup",
+                             exc_info=True)
+        try:
+            service.close()
+        except Exception:
+            logger.debug("road map service close failed during setup",
+                         exc_info=True)
+        raise
+
+
 class MotionConstraintManager:
     """运动约束管理器（松紧组合共用）。
 
@@ -64,6 +168,7 @@ class MotionConstraintManager:
     """
 
     def __init__(self, config: dict, *, nhc_warmup: int = 1):
+        self.config = config or {}
         ins_cfg = (config or {}).get("ins", {}) or {}
         self.nhc_enable = int(ins_cfg.get("nhc_enable", 0))
         self.zupt_enable = int(ins_cfg.get("zupt_enable", 0))
@@ -98,26 +203,99 @@ class MotionConstraintManager:
         self.residuals = ConstraintResidualLog(config)
         self.robust = build_robust_estimator(config)
 
+        # Road is an optional, synchronous derived observation.  Do not
+        # import any map/matching implementation until the section is enabled.
+        self.road_generator = None
+        self.road_constraint = None
+        self.road_diagnostics = None
+        self.road_provider = None
+        self.road_service = None
+        self.road_display = None
+        self._last_road_display_prefetch_timestamp: float | None = None
+        self.last_gnss_update_time: float | None = None
+        self._last_is_static = False
+        if _road_enabled_requested(config):
+            components = _create_road_components(config)
+            if components is not None:
+                self.road_generator = components[0]
+                self.road_constraint = components[1]
+                self.road_diagnostics = components[2]
+                self.road_provider = components[3]
+                self.road_service = components[4]
+                if len(components) > 5:
+                    self.road_display = components[5]
+
         # 里程计待消费队列（按时间戳升序；由 formator 保证输入有序）
         self.pending_odometers: collections.deque = collections.deque()
 
-        self.applied_counts = {"nhc": 0, "zupt": 0, "zaru": 0, "odometer": 0}
+        self.applied_counts = {
+            "nhc": 0, "zupt": 0, "zaru": 0, "odometer": 0, "osm": 0,
+        }
         self.static_count = 0
         self.detect_count = 0
+        self._closed = False
 
     # ---- 状态查询 ----
 
     @property
     def enabled(self) -> bool:
         return bool(self.nhc_enable or self.zupt_enable or self.zaru_enable
-                    or self.odometer_enable)
+                    or self.odometer_enable or self.road_generator is not None)
 
     def open(self) -> None:
         """打开可选的残差转储文件。"""
+        self._closed = False
         self.residuals.open()
+        if self.road_generator is not None:
+            self.road_generator.open()
 
     def close(self) -> None:
-        self.residuals.close()
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self.road_generator is not None:
+                self.road_generator.close()
+        finally:
+            try:
+                if self.road_diagnostics is not None:
+                    self.road_diagnostics.close()
+            finally:
+                try:
+                    if self.road_provider is not None:
+                        close = getattr(self.road_provider, "close", None)
+                        if close is not None:
+                            close()
+                finally:
+                    try:
+                        if self.road_display is not None:
+                            close = getattr(self.road_display, "close", None)
+                            if close is not None:
+                                close()
+                    finally:
+                        try:
+                            if self.road_service is not None:
+                                self.road_service.close()
+                        finally:
+                            self.residuals.close()
+
+    def reset(self, reason: str = "reset") -> None:
+        """Reset the road matcher/generator for a new navigation generation."""
+        if self.road_provider is not None:
+            reset = getattr(self.road_provider, "reset", None)
+            if reset is not None:
+                reset()
+        if self.road_generator is not None:
+            self.road_generator.reset(reason)
+        if self.road_display is not None:
+            reset = getattr(self.road_display, "reset", None)
+            if reset is not None:
+                reset()
+        self._last_road_display_prefetch_timestamp = None
+
+    def set_last_gnss_update_time(self, timestamp: float | None) -> None:
+        self.last_gnss_update_time = (
+            None if timestamp is None else float(timestamp))
 
     # ---- IMU 侧 ----
 
@@ -159,6 +337,7 @@ class MotionConstraintManager:
         返回 True 时调用方负责 ``estimator.feedback()``（约束层不做反馈，
         与 skills/NHC_ZUPT.md §7.3 一致）。
         """
+        self._maybe_prefetch_road_display(imu, estimator)
         if not self.enabled:
             return False
 
@@ -169,6 +348,7 @@ class MotionConstraintManager:
         is_static = bool(self.detector.detect(state.pos_e, state.vel_e))
         self.detect_count += 1
         self.static_count += 1 if is_static else 0
+        self._last_is_static = is_static
 
         # 里程计按时间戳消费: 静态历元的观测直接丢弃 (零速已由 ZUPT 覆盖),
         # 避免它们在队列里积压到下一个运动历元被"过期使用"。
@@ -201,11 +381,167 @@ class MotionConstraintManager:
                 applied |= self._inject(
                     "nhc", estimator, timestamp,
                     lambda est: self.constraints.build_nhc(est, imu))
+
         return applied
+
+    def _maybe_prefetch_road_display(self, imu: ImuMeasurement,
+                                     estimator) -> None:
+        """Prefetch maps for display-only mode at accepted IMU epochs."""
+        if (self.road_display is None
+                or self.road_generator is not None
+                or self.road_service is None):
+            return
+
+        try:
+            state = estimator.state
+            accepted = bool(estimator.ins_update.last_update_accepted)
+            state_timestamp = float(getattr(state, "timestamp", None))
+            imu_timestamp = float(getattr(imu, "timestamp", None))
+        except (AttributeError, TypeError, ValueError):
+            return
+        if (not accepted
+                or not math.isfinite(state_timestamp)
+                or not math.isfinite(imu_timestamp)
+                or not math.isclose(
+                    state_timestamp, imu_timestamp, rel_tol=0.0, abs_tol=1e-6)):
+            return
+
+        display_config = getattr(self.road_display, "config", None)
+        interval_value = getattr(display_config, "display_interval_s", 0.5)
+        try:
+            interval = float(interval_value)
+        except (TypeError, ValueError):
+            interval = 0.5
+        if not math.isfinite(interval) or interval <= 0.0:
+            interval = 0.5
+        previous = getattr(
+            self, "_last_road_display_prefetch_timestamp", None)
+        if (previous is not None
+                and state_timestamp - previous + 1e-6 < interval):
+            return
+
+        self._last_road_display_prefetch_timestamp = state_timestamp
+        try:
+            self.road_service.ensure_coverage(state.pos_e)
+        except Exception as exc:
+            logger.warning(
+                "road display coverage prefetch failed at t=%.6f: %s",
+                state_timestamp, exc)
+
+    def apply_road_constraints(self, imu: ImuMeasurement, estimator, *,
+                               meas_count: int = 0,
+                               is_static: bool | None = None) -> bool:
+        """Generate and apply one road packet after motion feedback.
+
+        ``apply_constraints`` deliberately keeps its existing public return
+        contract and only dispatches the ordinary motion branch.  The
+        integration layer feeds back that branch, then calls this method so
+        the road packet is linearized against the post-motion state and gets
+        its own feedback boundary.
+        """
+        if self.road_generator is None or self.road_constraint is None:
+            return False
+        if is_static is None:
+            is_static = self._last_is_static
+        if is_static:
+            return False
+
+        road_packet = self._generate_road_packet(
+            imu, estimator, is_static=bool(is_static), meas_count=meas_count)
+        return self._apply_road(
+            imu, estimator, is_static=bool(is_static),
+            meas_count=meas_count, road_packet=road_packet)
+
+    def _generate_road_packet(self, imu: ImuMeasurement, estimator, *,
+                              is_static: bool, meas_count: int):
+        if self.road_generator is None:
+            return False
+
+        try:
+            return self.road_generator.generate_from_imu(
+                estimator,
+                imu,
+                is_static=is_static,
+                meas_count=meas_count,
+                last_gnss_update_time=self.last_gnss_update_time,
+            )
+        except Exception as exc:
+            logger.warning("road packet generation skipped at t=%.6f: %s",
+                           float(getattr(imu, "timestamp", 0.0)), exc)
+            return None
+
+    def _apply_road(self, imu: ImuMeasurement, estimator, *, is_static: bool,
+                    meas_count: int, road_packet=None) -> bool:
+        if self.road_generator is None or road_packet is None:
+            return False
+
+        started = time.perf_counter()
+        measurement = None
+        result = None
+        accepted_rows = ()
+        applied = False
+        try:
+            measurement = getattr(road_packet, "road", None)
+            if measurement is None:
+                return False
+
+            if measurement.eligible_rows:
+                result = self.road_constraint.build(estimator, measurement)
+                built = getattr(result, "measurement", None)
+                row_labels = tuple(getattr(result, "row_labels", ()))
+                if built is not None and row_labels:
+                    info = {
+                        "row_labels": row_labels,
+                        "snapshot_id": getattr(measurement, "snapshot_id", None),
+                        "edge_id": getattr(
+                            getattr(getattr(measurement, "match", None),
+                                    "candidate", None),
+                            "edge_id", None),
+                    }
+                    applied = self._inject(
+                        "osm", estimator, float(measurement.timestamp),
+                        lambda _est, built=built: built,
+                        info=info,
+                    )
+                    if applied:
+                        accepted_rows = row_labels
+
+            # A pending eligible packet is consumed exactly once, including
+            # the NIS-rejected case where no row was accepted.
+            if measurement.eligible_rows:
+                try:
+                    self.road_generator.commit(measurement, accepted_rows)
+                except Exception as exc:
+                    # The EKF update already happened.  Preserve the applied
+                    # flag so the integration layer still performs feedback;
+                    # retrying commit here could consume the same packet twice.
+                    logger.warning("road packet commit failed at t=%.6f: %s",
+                                   float(measurement.timestamp), exc)
+            return applied
+        except Exception as exc:
+            logger.warning("road constraint skipped at t=%.6f: %s",
+                           float(getattr(imu, "timestamp", 0.0)), exc)
+            # Do not leave an eligible packet pending after a failed build or
+            # update; the next propagation must be able to continue normally.
+            if measurement is not None and measurement.eligible_rows:
+                try:
+                    self.road_generator.commit(measurement, ())
+                except Exception:
+                    logger.debug("road packet cleanup failed", exc_info=True)
+            return False
+        finally:
+            if measurement is not None and self.road_diagnostics is not None:
+                try:
+                    elapsed = time.perf_counter() - started
+                    self.road_diagnostics.record(
+                        measurement, result, accepted_rows, elapsed)
+                except Exception:
+                    logger.debug("road diagnostic record failed", exc_info=True)
 
     # ---- 内部: 单次伪量测注入 ----
 
-    def _inject(self, source: str, estimator, timestamp: float, build) -> bool:
+    def _inject(self, source: str, estimator, timestamp: float, build,
+                *, info: dict | None = None) -> bool:
         """构造 → (抗差) → joseph_update → 残差记录。"""
         built = build(estimator)
         if built is None:
@@ -246,6 +582,6 @@ class MotionConstraintManager:
                 x_posterior=estimator.x.copy(),
                 R_used=None if R_used is R else np.asarray(R_used).copy(),
                 std_res=std_res,
-                info={"n_obs": int(Z.size)},
+                info={"n_obs": int(Z.size), **(info or {})},
             ))
         return True

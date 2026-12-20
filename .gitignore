@@ -34,6 +34,7 @@ library/
 # Project directories excluded from version control.
 .vscode/
 exp-8-26/
+/road_data/
 
 .gitignore
 rtkrcv.nav
@@ -55,6 +56,9 @@ tests/*
 !tests/test_error_rslt_plot.py
 !tests/test_rtkpos_rtd.py
 !tests/test_odometer.py
+!tests/road/
+tests/road/*
+!tests/road/test_*.py
 !tests/tc/
 tests/tc/*
 !tests/tc/test_tc_multisystem_clock.py

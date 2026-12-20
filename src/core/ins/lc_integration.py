@@ -91,6 +91,7 @@ class LcIntegration:
         self.last_qins: int = 2
         # Updated only when an EKF GNSS measurement actually reaches Joseph.
         self.last_gnss_update_time: float | None = None
+        self._last_gnss_update_accepted = False
         # NHC warmup: 动态初始化后需等待首次 GNSS 量测更新修正 yaw, 再启用 NHC
         # (与 TcIntegration._nhc_warmup 一致, 默认 1 = 至少 1 次 GNSS 更新后启用)
         self._meas_count: int = 0
@@ -102,10 +103,37 @@ class LcIntegration:
             ins_cfg.get("imu_data_process_form", "rate")
         ).lower()
 
+    def close(self) -> None:
+        """Release motion, road-map and residual resources for this run."""
+        self.motion.close()
+
     def _emit_output(self, qins: int) -> None:
         """Emit a state at an exact fusion boundary when a stream is attached."""
         if self._output_callback is not None:
             self._output_callback(self.est.state, self.est.P, qins)
+        else:
+            self._step_road_display(
+                gnss_updated=bool(getattr(
+                    self, "_last_gnss_update_accepted", False)))
+        self._last_gnss_update_accepted = False
+
+    def _step_road_display(self, *, gnss_updated: bool) -> None:
+        """Run the read-only final-state matcher after output publication."""
+        display = getattr(getattr(self, "motion", None), "road_display", None)
+        if display is None or getattr(self, "est", None) is None:
+            return
+        step = getattr(display, "step", None)
+        if step is None:
+            return
+        try:
+            step(
+                self.est.state,
+                self.est.P,
+                getattr(self.est, "si", None),
+                gnss_updated=bool(gnss_updated),
+            )
+        except Exception as exc:
+            logger.warning("LC road display step skipped: %s", exc)
 
     def add_imu(self, imu: ImuMeasurement) -> None:
         """按 payload 类型消费 IMU，并检查 GNSS 队头时间戳。
@@ -410,8 +438,20 @@ class LcIntegration:
             self.est.meas_update_vel(gnss_with_vel)
 
         self.est.feedback()
-        if getattr(self.est, "last_meas_update_diag", None) is not previous_update:
+        has_update_diag = hasattr(self.est, "last_meas_update_diag")
+        gnss_updated = (
+            not has_update_diag
+            or getattr(self.est, "last_meas_update_diag", None)
+            is not previous_update
+        )
+        self._last_gnss_update_accepted = bool(gnss_updated)
+        if gnss_updated:
             self.last_gnss_update_time = float(gnss.timestamp)
+            setter = getattr(
+                getattr(self, "motion", None),
+                "set_last_gnss_update_time", None)
+            if setter is not None:
+                setter(self.last_gnss_update_time)
         self.last_qins = 3  # LC 量测更新完成
         self._meas_count += 1  # NHC warmup: 计数 GNSS 量测更新
 
@@ -432,3 +472,12 @@ class LcIntegration:
         if applied:
             self.est.feedback()
             self.last_qins = 3  # 约束量测更新完成
+
+        apply_road = getattr(self.motion, "apply_road_constraints", None)
+        road_applied = False
+        if apply_road is not None:
+            road_applied = bool(apply_road(
+                imu, self.est, meas_count=self._meas_count))
+        if road_applied:
+            self.est.feedback()
+            self.last_qins = 3  # 道路约束独立反馈

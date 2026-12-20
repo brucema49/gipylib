@@ -395,6 +395,45 @@ def _merge_mode_specific_ins(cfg: dict, ins_enabled: str) -> None:
             )
 
 
+def _validate_road_config(config: dict, ins_enabled: str | None = None,
+                          gnss_source: str | None = None):
+    """Validate road configuration at the same boundary as INS/GNSS modes."""
+    section = config.get("road")
+    if section is None:
+        return None
+    if not isinstance(section, dict):
+        raise ValueError("road must be a mapping")
+
+    if not _parse_bool(section.get("enabled", False), "road.enabled"):
+        return None
+
+    from src.core.road.road_config import RoadConfig
+
+    road = RoadConfig.from_config(config)
+    if not road.enabled:
+        return road
+
+    if ins_enabled is None:
+        ins_enabled = config.get("ins", {}).get("enabled")
+    if gnss_source is None:
+        gnss_source = config.get("gnss", {}).get("gnss_source")
+    supported = (
+        (ins_enabled == "lc" and gnss_source in ("internal", "awesome_external"))
+        or (ins_enabled == "tc" and gnss_source == "internal")
+    )
+    if not supported:
+        raise ValueError(
+            "road.enabled requires internal LC/TC or awesome_external LC"
+        )
+    if road.source == "local" and not (road.local_path or road.snapshot_id):
+        raise ValueError(
+            "road.local_path or road.snapshot_id is required when road.source='local'"
+        )
+    from src.core.road.road_diagnostics import _validate_output_paths
+    _validate_output_paths(road)
+    return road
+
+
 def load_config(path) -> dict:
     """加载 YAML 配置并做必要校验。
 
@@ -438,6 +477,8 @@ def load_config(path) -> dict:
             f"gnss_source must be one of {SUPPORTED_GNSS_SOURCES}, "
             f"got '{gnss_source}'"
         )
+
+    _validate_road_config(cfg, ins_enabled, gnss_source)
 
     # Validate the reader-facing raw-band domain at the configuration
     # boundary.  This deliberately resolves legacy (system, freq_ix) metadata

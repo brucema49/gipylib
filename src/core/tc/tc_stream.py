@@ -12,6 +12,7 @@
    output_callback 在提交点触发；GNSS 边界拆分时 head/tail 各写一个真实端点
 """
 import logging
+import math
 from typing import List, Optional
 
 import numpy as np
@@ -26,6 +27,47 @@ from src.log.tc_init_propagation_trace import (
 from src.log.tc_measurement_trace import TcMeasurementTraceWriter
 
 logger = logging.getLogger(__name__)
+
+
+def _gnss_updated_at(integration, state) -> bool:
+    updated_at = getattr(integration, "last_gnss_update_time", None)
+    timestamp = getattr(state, "timestamp", None)
+    try:
+        return (
+            updated_at is not None and timestamp is not None
+            and math.isclose(float(updated_at), float(timestamp),
+                             rel_tol=0.0, abs_tol=1e-6)
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _step_road_display(stream, integration, state, P, si) -> None:
+    """Final-display matching is observational and never breaks TC output."""
+    try:
+        display = getattr(getattr(integration, "motion", None),
+                          "road_display", None)
+        step = getattr(display, "step", None)
+        if not callable(step):
+            return
+        timestamp = getattr(state, "timestamp", None)
+        try:
+            timestamp = float(timestamp)
+        except (TypeError, ValueError):
+            timestamp = None
+        generation = getattr(state, "generation", None)
+        last_epoch = getattr(stream, "_last_road_display_epoch", None)
+        if (timestamp is not None and last_epoch is not None
+                and generation == last_epoch[0]
+                and math.isclose(timestamp, last_epoch[1],
+                                 rel_tol=0.0, abs_tol=1e-6)):
+            return
+        step(state, P, si,
+             gnss_updated=_gnss_updated_at(integration, state))
+        if timestamp is not None:
+            stream._last_road_display_epoch = (generation, timestamp)
+    except Exception:
+        logger.debug("TC road display skipped", exc_info=True)
 
 
 _SYSTEM_NAME_TO_UGNSS = {
@@ -311,6 +353,7 @@ class TcStream:
                 state, P, si, q, qins, num_sv,
                 update_info=getattr(self._integ, "last_update_info", None),
             )
+        _step_road_display(self, self._integ, state, P, si)
         self._output_count += 1
 
     def _write_gnss_only(self, obsr, obsb, nav, t_gnss: float) -> None:

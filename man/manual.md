@@ -577,6 +577,97 @@ python tools/make_odometer_from_truth.py phone1515/hm4ref.pos \
     --resample 100 -o phone1515/odometer_100hz.csv
 ```
 
+### 3.13.1 道路辅助组合导航（road）
+
+道路功能默认关闭，旧配置不需要增加 `road` 段。启用时只支持 internal LC/TC
+以及 awesome_external LC；普通 `external` 对齐输出和 `ins.enabled: off` 会在配置
+校验阶段拒绝。地图、缓存和派生道路文件统一放在项目根目录 `road_data/`，建议先用
+`map_mode: offline` 固定本地快照：
+
+```yaml
+road:
+  enabled: true
+  constraint_enable: true       # GNSS 更新前生成并注入道路约束
+  display_match_enable: true    # GNSS 更新后独立生成最终显示匹配
+  display_interval_s: 0.5
+  source: local
+  map_mode: offline
+  local_path: road_data/roads.osm
+  matcher: hmm
+  match_interval_s: 0.5
+  heading_enable: true
+  lateral_enable: true
+  heading_interval_s: 1.0
+  lateral_interval_s: 2.0
+  heading_min_distance_m: 5.0
+  lateral_min_distance_m: 10.0
+  diagnostics_enable: true
+  diagnostics_path: road_data/road_diagnostics.jsonl
+  matched_track_path: road_data/matched_track.csv
+```
+
+#### 实际时序与两类输出
+
+每个成功传播历元按以下顺序执行：普通运动约束反馈完成 → GNSS 前道路关联及道路
+约束（`constraint_enable`）→ GNSS 更新 → 最终解定稿后的显示匹配
+（`display_match_enable`）。道路关联与最终显示使用独立状态；显示端只读，不反馈
+滤波器、不调用 `commit`，也不改变 GNSS 权重。道路观测在 LC/TC 成功传播的同一调用
+栈中同步生成，不创建文件读取线程或 EOF 协议。未到采样时间、传播失败、无图或无
+可靠行时不补发，IMU 传播继续进行。
+
+`road.jsonl` 记录道路约束阶段，记录带有 `phase=pre_gnss_constraint`。
+显示诊断默认写入同目录的 `display.jsonl`，记录带有 `phase=final_display`。
+旧日志没有 `phase` 时按
+约束前记录处理。每条约束记录可包含 `timestamp`、`status`、`snapshot_id`、`edge_id`、
+`eligible_rows`、`accepted_rows`、`reasons`、`signed_lateral_m`、`heading_rad`、
+`NIS`、`elapsed_s`、候选数/分数和路径边序列。评估时只统计 truth 时间范围内的
+`pre_gnss_constraint` 记录；`accepted_rows` 分别累计 `heading`/`lateral`，两行同时
+接受按一次联合 Joseph 注入计数。
+
+`matched_track_path` 指定最终显示 CSV 的路径，回放配置使用 `matched.csv`。
+每条记录含时间戳、匹配状态、地图快照和路段，原始和显示坐标分别使用
+`raw_lon,raw_lat` 和 `display_lon,display_lat`。`display_level` 为 `lane`、`road`
+或 `raw`。`gnss_updated` 表示该历元成功完成 GNSS 更新。无图、匹配不确定或匹配器异常
+时保留原始坐标，并记录 `degradation_reason`。同时启用诊断与显示 CSV 时，
+`diagnostics_path` 和 `matched_track_path` 必须指向不同文件。
+`baseline` 和 `match` 的约束统计均为空，`match` 的显示统计来自该组自己的 CSV。
+
+#### 默认阈值与门控
+
+默认匹配周期为 `match_interval_s=0.5 s`（2 Hz），显示周期为
+`display_interval_s=0.5 s`（2 Hz）；航向行为 `heading_interval_s=1.0 s`、最小行程
+`5 m`，横向行为 `lateral_interval_s=2.0 s`、最小行程 `10 m`。首次道路约束须满足
+预热、至少 `min_match_streak=3` 个连续匹配、`min_log_score_gap=2.0` 及路段/方向
+质量门控。默认运动门控为 `min_speed_mps=3.0`、`min_straight_length_m=15.0`、
+`max_heading_diff_deg=20.0`、`turn_window_s=2.0`、`max_turn_angle_deg=15.0`、
+`max_yaw_rate_deg_s=10.0`；恢复需同时满足 `resume_turn_angle_deg=5.0`、
+`resume_yaw_rate_deg_s=3.0`、`resume_straight_samples=3`。道路交叉口保护距离为
+`junction_guard_m=15.0`，最大断档 `max_gap_s=5.0`。
+
+航向行和横向行分别维护自己的最近接受时间/行程；静止、低速、倒车、急转、方向
+不可信、平行道路歧义、无可靠宽度或地图过期时只跳过受影响的行。单行先做标准化
+新息门控，再对剩余行做联合 NIS 门控，默认 1D/2D 阈值分别为 `6.63/9.21`；仅
+通过的行进入滤波。两行均通过时合并为一次道路 Joseph 更新，单行通过时只注入该行，
+并且只有实际接受的行推进对应的节流时钟。
+
+#### 五组消融与合成评估
+
+`road_data/data_cpt/` 中的五组配置固定为：`baseline` 关闭道路、`match` 仅显示、
+`yaw` 约束加显示且只启用航向行、`lateral` 约束加显示且只启用横向行、`fusion`
+约束加显示且两行均启用。各组分别写入自己的 `output_dir`、`matched.csv` 和
+`road.jsonl`；边界模式的估宽设置及独立输出路径保持不变。
+
+仅做合成验收时运行：
+
+```powershell
+python -m pytest road_data/data_cpt/test_evaluate.py -q
+python road_data/data_cpt/evaluate.py --all-runs
+```
+
+评价脚本把五组导航结果限制在 truth 的首尾时间内，在同一组共同历元上比较；不带
+`--all-runs` 时仍兼容旧的 `baseline/match/fusion` 三组调用。GNSS 自适应调权尚未
+纳入本轮流程，列为后续独立研究，当前消融保持 GNSS 噪声配置一致。
+
 ### 3.14 可选状态参数开关
 
 **适用模式**：松紧组合共用 —— 写入 `ins` 段。

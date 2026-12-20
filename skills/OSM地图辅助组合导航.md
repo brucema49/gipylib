@@ -2,13 +2,13 @@
 
 **目标**　在 GInsStream 中增加 OSM 路网在线查询、离线路网缓存、基于 FMM/HMM 的路网匹配、匹配轨迹重建及道路横向位置/航向伪量测更新，支持 LC 与 TC（SPP/RTD/RTK-TC）。
 
-**总体架构**　以 `src/core/road/` 为独立路网算法包。地图下载、解析、拓扑、候选投影、最短路径、HMM 匹配、观测构造和道路约束管理均在该包实现。`src/stream` 负责在导航历元生成统一道路观测包，匹配结果经质量筛选后由解算线程线性化。复用本项目的 ECEF 机械编排、误差状态滤波、运动约束调度和日志接口，`tools/fmm/` 作为算法及结果对照的参考源码。
+**总体架构**　以 `src/core/road/` 为独立路网算法包。地图下载、解析、拓扑、候选投影、最短路径、HMM 匹配、观测构造和道路约束管理均在该包实现。GNSS 更新前，`src/stream` 依据运动约束处理后的 INS 状态生成道路伪观测。GNSS 更新完成后，输出端用本历元最终导航解单独执行路网匹配，生成地图显示轨迹。复用本项目的 ECEF 机械编排、误差状态滤波、运动约束调度和日志接口，`tools/fmm/` 作为算法及结果对照的参考源码。
 
 **技术栈**　Python、NumPy、Shapely 2.x（空间索引）、SQLite、OSMnx 2.x（地图获取/图数据互操作）、OSM2GMNS（可选的 OSM/GMNS 转换）。以 Windows Python 环境为实施与验证目标，依赖版本须在实施时根据项目实际 Python 版本和 wheel 可用性锁定。
 
 **规划依据**　[车载组合导航与 OSM 融合调研及公式推导（共享对话）](https://chatgpt.com/share/6b266bd0-f7c0-83ec-9139-c8d8e25ee51e)、本仓库 `src/core/ins/`、`src/core/tc/`、`src/core/motion/` 以及 `tools/fmm/`。原文中的 ENU/真值减估计/RFU 模型在此按项目现行 ECEF/ψ-error/FRD 约定修正。
 
-> 本文件是设计与后续实施任务清单。当前阶段仅完善本规划，目录、接口及参数均为拟新增项；具体代码、依赖安装与地图下载在实施阶段执行。
+> 本次修订规定后续实现的目标时序。现有 `SensorData.road` 中的 `match` 属于约束前的道路关联。最终显示匹配、累计转角门控和 GNSS 噪声调节须按下述方案另行实施和验收。
 
 ## 一、功能范围与总体数据流
 
@@ -19,22 +19,48 @@
 - 道路航向、横向位置（道路边界软约束优先）作为独立开关的伪观测送入已有 EKF；地图不确定性、车道偏移和匹配可信度参与质量管理。
 - OSM 是普通矢量道路地图，约束具有道路级精度。直线上的沿路位置、高程和具体车道无法由这些观测直接确定。
 
+### 1.1 同历元处理顺序
+
+**机械编排与误差传播 → 里程计优化 → NHC → 零速更新 → 路网约束 → GNSS 更新 → 路网匹配与地图显示**。箭头表示执行优先级。每个环节由开关、运动状态、观测是否到期和质量判据决定，跳过的环节直接传递当前状态。同一历元只判定一次动静状态。
+
 ```mermaid
 flowchart TD
-    A[Overpass / OSMnx / 本地 OSM 数据] --> B[osm_query / osm_loader]
-    B --> C[road_graph + road_cache]
-    C --> D[road_geometry + candidate_search]
-    C --> E[routing + UBODT]
-    F[LC/TC 已接受的 IMU 传播状态] --> S[src/stream 同步道路观测生成器]
-    S --> D
-    D --> G[HMM/FMM 路网匹配]
-    E --> G
-    G --> H[SensorData.road 匹配结果和候选约束行]
-    H --> I[core/road 同历元构造 Z H R 并检查 NIS]
-    I --> J[运动约束调度与现有 Joseph EKF]
-    J --> K[现有闭环反馈与导航结果]
-    H --> L[离线回溯、道路匹配轨迹与诊断]
+    A[IMU 机械编排与协方差传播] --> B{运动状态}
+    B -->|运动| C[有效里程计前向速度更新]
+    C --> D[NHC 侧向及垂向速度约束]
+    B -->|静止| E[按需执行 ZUPT 和 ZARU]
+    B -->|未确定| F[汇总普通运动约束反馈]
+    D --> F
+    E --> F
+    F --> G[按需关联局部道路并约束 INS]
+    M[只读路网快照] -.-> G
+    G --> H{本历元有可用 GNSS 观测}
+    H -->|有| I[LC 或 TC 更新及反馈]
+    H -->|无或被拒| J[保留当前导航解]
+    I --> K[冻结最终导航状态及协方差]
+    J --> K
+    K --> L[输出原始导航解]
+    K --> N[按需执行最终路网匹配]
+    M -.-> N
+    N --> O[车道或道路显示轨迹]
 ```
+
+普通运动约束参考 `E:\program_project\python\gipylib-plus\src\core\motion\`。其中 `motion_manager.py` 的 `apply_constraints` 按动静分支选择观测，`_build_nhc_odometer` 分别检查前向速度和虚拟 NHC，`odometer_observation.py`、`vehicle_extrinsics.py` 提供观测与车辆参考点处理思路。参考项目的 `measurement_update_order.py` 管理 AI 速度与 GNSS 的先后，本项目的道路处理顺序由本节统一规定。
+
+| 状态 | 本历元可执行的更新 | 跳过条件 |
+|---|---|---|
+| 运动 | 有效里程计先约束前向速度，随后 NHC 独立约束侧向和垂向。之后按行检查道路约束 | 里程计缺测或过期时 NHC 仍可执行。已由其他来源约束的同一速度分量去重。运动分支跳过 ZUPT/ZARU |
+| 静止 | 按各自开关和抽取周期执行 ZUPT，满足零角速率条件时可叠加 ZARU | 跳过里程计速度更新、NHC 和道路伪观测。丢弃已过期轮速，起步后重建直行稳定计数 |
+| 动静未确定 | 保留传播结果，等待有效的 GNSS 更新 | 暂停依赖动静判定的伪观测。NHC 未到期或被拒绝并不代表静止 |
+
+### 1.2 两种路网用途与数据边界
+
+| 环节 | 使用状态 | 产物和用途 |
+|---|---|---|
+| GNSS 前的路网约束 | 已融合本历元有效普通运动约束的 INS 位置、姿态、速度和协方差 | 局部候选关联确定当前可用的道路切线、法向和边界。通过门控的横向、航向行进入 EKF，反馈后得到 GNSS 更新的先验 |
+| GNSS 后的路网匹配 | GNSS 更新、抗差重试和最终反馈全部结束后冻结的最优可用导航解 | 独立进行 HMM/FMM 路段与行驶方向判定，生成面向地图的显示坐标、路径、置信度和来源标记。显示结果只进入输出端 |
+
+两端可共享同一版本的拓扑、几何索引和只读路由表。各自持有匹配窗口、前驱、采样时间和连续性记录。显示端禁用或失败时，约束端仍能独立关联道路。仅开启显示时，直接使用普通组合导航解。显示点、车道偏移、全轨迹回溯结果均禁止写回 INS、P、约束端历史或 GNSS 噪声估计。
 
 核心约束：地图后端导入后统一接口，禁止运行时通过 `tools/fmm` 的 CLI、SWIG Python 绑定、外部匹配服务来代替项目内算法。算法模块可参考 FMM 代码的几何和动态规划思路，维护本项目自己的类型、时序、质量门控及测试。地图下载与预处理不进入 100 Hz IMU 传播线程。功能默认关闭，老配置可直接运行。
 
@@ -83,7 +109,7 @@ out body;
 - **启动准备**　显式 bbox 优先；后处理可根据输入轨迹粗略包围盒生成分块区域（轨迹仅在本地计算，服务端收到区域查询）。没有先验轨迹时，INS 初始化成功后以当前位置生成 bbox。建议地图范围在轨迹外加 1 km 缓冲，优先复用覆盖查询区的完整快照。不要上传逐历元定位序列。
 - **在线/流式**　地图缺失或车辆距离覆盖边界小于 300 m 时，后台触发下一片预取（例如 2 km 半径，可配置），合并相邻区域、去重请求并限并发为 1。网络请求设置超时、重试和退避（429/超时/5xx），缓存已验证的数据；IMU 线程通过只读快照使用成功加载结果。下载中、失败、路网外均返回未匹配，继续当前导航；旧结果禁止直接作为新历元伪观测。
 - **离线**　`offline` 模式只查本地缓存或显式文件；`auto` 模式缓存优先、缺失时查询；`online` 允许主动刷新并预取。研究数据应固定缓存 `snapshot_id`；切换时重建空间索引和路由表，匹配器重置/重新获取稳定匹配。禁止在同一匹配窗口中混用不同版本图 ID。
-- **缓存设计**　拟使用 `data/road_cache/<snapshot_id>/raw.osm`（或原始 GraphML/PBF）、`network.sqlite`、`manifest.json`、可选 `ubodt.sqlite`。`network.sqlite` 含 `nodes, edges, turn_restrictions`，折线保存为 WGS84 坐标序列（JSON），长度和累计距离在内存米制索引中生成。键由原始快照哈希、范围、过滤规则、解析版本、坐标原点/分块和路由算法参数确定；原始文件先临时写入并验证后原子发布。并发去重、失效重建、数据过期策略须支持可重复离线实验。数据归属按 [OpenStreetMap 版权和 ODbL 说明](https://www.openstreetmap.org/copyright) 记录。
+- **缓存设计**　拟使用 `road_data/cache/<snapshot_id>/raw.osm`（或原始 GraphML/PBF）、`network.sqlite`、`manifest.json`、可选 `ubodt.sqlite`。`network.sqlite` 含 `nodes, edges, turn_restrictions`，折线保存为 WGS84 坐标序列（JSON），长度和累计距离在内存米制索引中生成。键由原始快照哈希、范围、过滤规则、解析版本、坐标原点/分块和路由算法参数确定；原始文件先临时写入并验证后原子发布。并发去重、失效重建、数据过期策略须支持可重复离线实验。数据归属按 [OpenStreetMap 版权和 ODbL 说明](https://www.openstreetmap.org/copyright) 记录。
 
 ### 2.4 依赖和数据下载清单
 
@@ -115,7 +141,8 @@ out body;
 | `candidate_search.py` | 按路段建立 STRtree、半径与 Top-K 搜索、方向及属性预筛 | `CandidateSearch.query(obs: RoadMatchInput) -> list[RoadCandidate]` |
 | `road_routing.py` | 受截断距离的有向最短路径、转向限制、同边/跨边沿路距离 | `RoadRouter.transition(a, b, max_distance_m) -> RouteResult / None`；`RouteResult` 含 length_m、path_edge_ids |
 | `ubodt.py` | FMM 上界 OD 表生成、缓存、查表与回退；支持转向状态 | `Ubodt.build(graph, bound_m)`, `lookup(...) -> RouteResult / None` |
-| `road_matcher.py` | 原生 HMM 发射/转移概率、Viterbi 增量与批量匹配、断点处理和质量 | `RoadMatcher.step(obs, snapshot) -> MatchResult`；`match_trajectory(observations, snapshot) -> list[MatchResult]`；`reset()` |
+| `road_matcher.py` | 约束关联和最终匹配各建独立实例。原生 HMM 发射/转移概率、Viterbi 增量与批量匹配、断点处理和质量 | `RoadMatcher.step(obs, snapshot) -> MatchResult`；`match_trajectory(observations, snapshot) -> list[MatchResult]`；`reset()` |
+| `road_display.py`（拟新增） | 在 LC/TC 最终解出口接收只读快照，独立调用匹配器并选择车道或道路显示几何 | `RoadDisplayMatcher.step(final_state, snapshot) -> DisplayMatch`，由输出端单独调度 |
 | `road_trajectory.py` | 路网路径回溯、按 offset 截取边折线、拼接与轨迹输出 | `reconstruct_path(matches, graph) -> list[MatchedTrackPoint]`；`write_matched_track(path, points)` |
 | `road_constraint.py` | 道路横向位置和航向的 Z/H/R 构造、道路边界模型及 NIS 门控 | `RoadConstraint.build(estimator, measurement: RoadMeasurement) -> RoadConstraintResult`，仅线性化包中允许的行 |
 | `road_manager.py` | 地图服务生命周期、匹配输入、HMM 和分行时距门控 | `RoadConstraintManager.open()`、`sample(context) -> RoadMeasurement / None`、`commit(measurement, accepted_rows)`、`reset(reason)`、`close()` |
@@ -129,7 +156,7 @@ out body;
 
 - `RoadNode`: `node_id`, `lon_deg`, `lat_deg`, `tags`。`RoadEdge`: `edge_id`, `osm_way_id(s)`, `source_id`, `target_id`, `geometry_lonlat`（按行驶方向排列的完整折线）、`length_m`, `tags`, `width_m`（未知可空）、方向及限制标志。同节点对允许多条边；同一双向 OSM way 建两个方向的边，反向边反转几何与 offset 起点；稳定 ID 包含 way、分段和方向，严禁按道路名做唯一键。
 - `RoadGraph`: `snapshot_id`、node/edge 字典、邻接和转向限制、覆盖范围和来源质量。`RoadFrame`: ENU 原点（WGS84）、ECEF 原点和旋转矩阵。局部米制折线索引以区域分块构建，超出有效半径时换块并重建查询状态，WGS84 原始几何及稳定 ID 保留。
-- `RoadMatchInput`: Unix 时间戳、ECEF 车辆约束点、水平 ENU 位置及协方差（m²，使用约束点位置雅可比 J 将当前 P 投影为 J P Jᵀ，包含有效杆臂/姿态交叉项）、车辆前向航向（rad）、速度/位移及航向有效性、GNSS 最近成功更新时刻（可选上下文）。输入缺少航向/协方差时使用明确配置的保守噪声，只在信息有效时加相应概率项。导航匹配优先使用更新前的状态与历史 INS/里程计位移，避免把本次道路反馈后的结果重新作为本次观测。
+- `RoadMatchInput`: Unix 时间戳、ECEF 车辆约束点、水平 ENU 位置及协方差（m²，使用约束点位置雅可比 J 将当前 P 投影为 J P Jᵀ，包含有效杆臂/姿态交叉项）、车辆前向航向（rad）、速度/位移及航向有效性、GNSS 最近成功更新时刻（可选上下文）。输入缺少航向/协方差时使用明确配置的保守噪声，只在信息有效时加相应概率项。约束端使用普通运动约束反馈后的状态及历史位移，显示端使用最终导航解。两端分别构造输入，时间戳相同也须区分来源。
 - `RoadCandidate`: `edge_id`, `segment_index`, `q_en`, `q_lonlat`, `offset_m`, `distance_m`, `signed_lateral_m`, `alpha_raw`, `tangent_en`, `heading_rad`, `width_m`, 局部曲率、交叉口距离、投影是否在线段内部、道路质量标签。`offset_m` 从有向边起点累计。同几何不同方向分别保留。
 - `MatchResult`: `timestamp`, `snapshot_id`, `status`（matched/unmatched/ambiguous/outside/no_map）、选中候选（可空）、累计 log-score、次优分差、稳定计数、候选数量、方向置信度和路段置信度、`path_edge_ids`、原因。地图约束只使用对应当前历元和快照的匹配结果。`MatchedTrackPoint` 记录输入时刻、匹配经纬度、道路 ID、offset、状态；插入的道路形状顶点单独记录几何，避免伪造定位时刻。
 
@@ -182,6 +209,10 @@ $$V_k(j)=\log e_k(j)+\max_i[V_{k-1}(i)+\log t_{ij}],$$
 ### 4.4 匹配轨迹及平滑
 
 `road_trajectory.py` 按每个匹配点的 offset 精确截取首尾有向边，中间根据最短路恢复完整折线；输出输入时刻对应的匹配点及完整路径（CSV/GeoJSON），允许导出原始位置和道路投影距离供绘图。离线 Viterbi 全轨迹回溯可消除局部误匹配抖动，几何轨迹沿道路插值可用于对照。道路投影结果属于匹配轨迹；组合导航轨迹由 EKF 自身输出，禁止借投影或插值直接改写 INS 位置。分段断点单独输出，防止跨越无路区或 GNSS 长中断进行虚假连线。
+
+**车道显示规则**　显示端先确定有向路段。有可信车道中心线和可靠车道归属时，才将最终导航点投影到该车道，输出 `lane_id`。仅有普通 OSM 中心线、车道数或估计宽度时，按行驶方向显示道路级投影，`lane_id` 留空。多层道路、平行路或路口无法消歧时保留原始导航坐标并标记未确定。不得把估宽假设当作车道识别结果。
+
+`DisplayMatch` 保留时间、快照 ID、原始导航经纬度、显示经纬度、路段 ID、可空车道 ID、`display_level=lane/road/raw`、匹配置信度、GNSS 更新状态和降级原因。在线只消费已定稿的导航状态。离线回溯可优化显示轨迹，独立保存输出。
 
 ### 4.5 FMM 参考源码与项目内对应关系
 
@@ -281,6 +312,33 @@ $$Z=\begin{bmatrix}Z_p\\Z_\psi\end{bmatrix},\quad H=\begin{bmatrix}H_p\\H_\psi\e
 
 同一道路的地图误差具有时间相关性。道路匹配用到了导航预测，匹配分数仅用于门控或保守降权。投影点是路径关联结果，禁止再以独立二维位置注入。第六节规定每行的更新上限和最小行程，实车回放还需检查协方差一致性及错误锁路恢复。
 
+### 5.5 大转弯期间停用航向约束
+
+在每个成功传播的 IMU 段计算车辆转向，覆盖道路观测采样之间的急转弯。使用补偿零偏、比例因子和安装角后的车辆航向变化。以同一传播段起点和终点的车体前向计算纯机械编排航向增量，剔除滤波反馈跳变。时间窗按导航时间维护，跨 ±π 时先归一化。
+
+$$
+\Delta\psi_i=\operatorname{wrap}(\psi_{i,\mathrm{prop}}-\psi_{i,\mathrm{start}}),\qquad
+A_W(t)=\sum_{t-W<t_i\le t}|\Delta\psi_i|.
+$$
+
+这里的转角指车身航向的累计变化，单位为度或弧度，参数读入时统一转换成弧度。累计绝对值可捕获先左后右的 S 弯。若只有陀螺速率，则用补偿后的车辆偏航角速度按实际段长积分，分割 IMU 段只累计一次。
+
+| 判据 | 建议初值 | 拒绝原因 |
+|---|---|---|
+| 最近 2 s 累计转角达到 15° | `turn_window_s=2.0`，`max_turn_angle_deg=15.0` | `heading:turn_angle`，可识别瞬时角速度较小的持续转弯 |
+| 瞬时偏航角速度绝对值达到 10°/s | `max_yaw_rate_deg_s=10.0` | `heading:yaw_rate`，快速响应转弯开始 |
+| 车体前向与候选道路局部切线夹角绝对值达到 20° | `max_heading_diff_deg=20.0` | `heading:direction_mismatch`，拒绝方向不一致的候选 |
+
+前两项任一超限立即锁定航向禁用状态并清空航向稳定计数。移除航向观测行及相应方差，避免以零残差继续压缩协方差。累计转角回落到 5° 以下、角速度低于 3°/s 后，连续 3 个到期关联样本都满足直行、方向一致且稳定，才重新启用航向。启动、断档或重初始化后须重新积满时间窗。第三项独立检查，方向不符时跳过本次航向行并重新判稳。
+
+横向行独立检查路段唯一性、曲率、内部投影、道路宽度和边界死区。急弯导致法向不稳、接近交叉口、掉头或换路歧义时同时暂停横向行。禁用航向行期间仍可执行 GNSS 更新和最终显示匹配。上述数值为待标定初值。
+
+### 5.6 道路信息辅助 GNSS 测量噪声优化（后续研究）
+
+默认关闭。先在 GNSS 更新前记录道路关联质量、地图不确定度和约束前的独立 GNSS 一致性诊断。经独立回放验证后，才允许在 GNSS 量测构造处对可疑观测做有上限的方差膨胀。LC 可评估水平位置在道路法向的偏差，TC 结合逐星伪距、载波或多普勒新息、卫星几何和信号质量判定。道路横距本身无法定位异常卫星。
+
+使用道路更新前留存的预测状态计算一致性，避免将已被道路约束拉近的残差再次当成独立证据。GNSS 的实际更新仍使用道路反馈后的先验。无图、转弯、关联不可靠或缺少独立证据时沿用原 GNSS 噪声模型。记录原始及实际 R、权重和原因，避免与已有抗差流程重复降权。该扩展独立消融，禁止引用本历元最终显示匹配结果。
+
 ## 六、道路观测生成与 LC/TC 接入
 
 ### 6.1 从 src/stream 生成同历元道路观测
@@ -294,25 +352,27 @@ $$Z=\begin{bmatrix}Z_p\\Z_\psi\end{bmatrix},\quad H=\begin{bmatrix}H_p\\H_\psi\e
 | `src/core/data_types.py` | 在 `SensorData` 末尾追加 `road: Optional["RoadMeasurement"] = None`，用 TYPE_CHECKING 引入类型。生成器保证其他载荷均为空，消费端校验 tag 和载荷。旧构造调用保持兼容 |
 | `src/core/road/road_types.py` | 定义只读输入上下文、匹配输入、道路观测包及线性化结果，数组复制或只读引用，避免保留可变估计器状态。包入口延迟导入以避免循环依赖 |
 
-**数据契约与消费步骤**
+**同历元数据流**
 
-1. 现有 `Logger/TcLogger → LcStream/TcStream.feed_imu → LcIntegration/TcIntegration` 完成实际传播。仅在 `ins_update.last_update_accepted` 为真且状态与 IMU 段末时间一致时生成 `RoadEpochContext`。包含运行代次、Unix 秒、当前名义状态、位置与姿态及杆臂相关协方差块和索引、角速度（增量 IMU 用 `rate_view()`）、静止判据、预热计数和最近成功 GNSS 时间。禁止从预读队列获取未来观测。
-2. `MotionConstraintManager.apply_constraints` 在静态检测后、任何本轮运动量测写入前调用 `generate`。管理器先做轻量时间检查，匹配到期后以第三节 `RoadMatchInput` 运行一次 `RoadMatcher.step`。未到期或重复时刻返回 None。到期但缺图、静止或无可靠候选时发出带原因的空行包，清除失效的连续计数。纯匹配模式保留匹配输出，关闭全部约束行。
-3. `RoadMeasurement` 保存 `generation, timestamp, snapshot_id, match: MatchResult, eligible_rows, reasons`。有效行携带冻结的有向线段端点（WGS84）、局部基准、法向、道路航向 rad、半宽 m、横向模式和各行噪声方差。横向观测目标为中心线零偏或最近边界的有符号偏移，航向目标为已消歧的切线方向。包中保留物理观测及关联信息，H、滤波新息和增益只在消费时计算。
-4. 现有 ZUPT/ZARU 或 Odo/NHC 先按原规则更新。道路消费端核对运行代次、时间、快照和单次消费标志，用当前 `si.dim` 和名义状态构建候选行，依次检查几何、死区、逐行和联合 NIS。使用此时的 x、P，传给 `_inject` 的仍是原始 Z，避免重复扣除 Hx。行顺序固定为 lateral、heading，删除无效行时同步裁剪 Z/H/R 和标签。两行同时有效只执行一次 `_inject("osm", ...)`。
-5. 道路注入返回成功后，`commit` 只推进实际接受行的时钟，合并其他运动更新的 applied 标志。由 `_apply_constraints` 统一执行一次运动约束反馈并设置 `last_qins=3`。仅匹配、空行或拒绝不触发道路反馈，不增加 GNSS 更新计数，不刷新 GNSS 时间。历史回溯和诊断输出不得重新进入解算。
+1. `Logger/TcLogger → LcStream/TcStream.feed_imu → LcIntegration/TcIntegration` 推进到真实 IMU 段末。检查 `last_update_accepted`、状态时间及运行代次，更新转角窗口，按 §1.1 执行普通运动约束。里程计与 NHC 可顺序更新，统一反馈一次。静止分支执行到期的 ZUPT/ZARU。
+2. **普通运动约束反馈完成后、GNSS 更新前**，从最新名义状态和 P 构造 `RoadEpochContext`。包括运行代次、Unix 秒、车辆参考点、姿态和杆臂相关协方差块、补偿角速度、动静判据、预热计数和最近成功 GNSS 时间。约束端到期才查询当前快照，执行因果道路关联。约束关闭时跳过此环节。
+3. `RoadObservationGenerator` 仅封装约束端 `SensorData.road`。未到期返回 None，缺图或无可用行时保留空行包及原因。`RoadMeasurement` 保存代次、时间、快照、关联证据、冻结几何、行标签、目标和方差。按 §5.5 筛行后在消费时用当前 `si.dim`、x、P 构造 Z/H/R，检查单行和联合 NIS。有效行以 lateral、heading 顺序合并为一次 `_inject("osm", ...)`。
+4. 成功注入道路观测后独立反馈一次并仅确认已接受的行。无行时跳过道路反馈。普通运动与道路两阶段分别管理已更新标志，禁止外层再次反馈同一增量。任何道路操作均不增加 GNSS 成功计数或刷新 GNSS 时间。
+5. **GNSS 更新**使用上述最新状态。LC 处理有效位置与速度，TC 处理原始 GNSS 观测并完成抗差重试、降级或固定解选择。仅在 GNSS 成功更新时执行对应反馈。无观测、掩码或拒绝时沿用当时最优可用状态并标明来源。
+6. **最终路网匹配**由 LC/TC 最终解出口在本历元所有更新结束后独立触发。冻结导航状态、P 和质量标记，按显示周期调用 `RoadDisplayMatcher`。匹配轨迹与原始导航结果分别写出。显示端只读，既不执行 `commit`，也不产生伪观测或反馈。
 
-道路包在同一调用栈生成并消费，无独立文件、队列或 EOF。沿用现有 GNSS 插值和 head/tail 顺序，排除 TC 预测副本、GNSS 重试和输出回调。GNSS 掩码期间只要 IMU 正常推进，匹配仍按导航时间运行，约束继续受预热、失锁和质量门控。地图服务只在历元边界切换快照，失效包直接丢弃。
+同一个 GNSS 边界必须先完成该时刻的更新决策，再输出该时刻的显示匹配。插值 head 与 tail 按各自真实时刻处理，禁止挪用下一段的状态。以运行代次和时间戳对两端分别去重，排除预测副本、同历元 GNSS 重试和重复输出回调。两端独立重置历史，过期快照和跨代次结果丢弃。
 
 ### 6.2 匹配采样和伪观测更新频率
 
-以下为车载回放的建议初值。**匹配频率决定何时产生新的道路包，约束频率决定每行最多多久使用一次。** 每次只消费当前新包，低质量路段允许零更新。
+以下为车载回放的建议初值。**约束关联、各行注入和最终显示分别计时。** 每次只消费当前新包，低质量路段允许零更新。
 
 | 环节 | 默认时间间隔 | 最小有效行程 | 设计依据 |
 |---|---:|---:|---|
-| 路网匹配与道路包生成 | 0.5 s（2 Hz） | 无 | 以 15 m/s 行驶时每约 7.5 m 重新关联道路，连续 3 个样本跨约 1 s，便于识别路口和换路 |
+| GNSS 前道路关联与约束包生成 | 0.5 s（2 Hz） | 无 | 以 15 m/s 行驶时每约 7.5 m 重新关联道路，连续 3 个样本跨约 1 s，便于识别路口和换路 |
 | 航向行 | 1 s（最高 1 Hz） | 5 m | 仅稳定直行且方向可信时提供航向，抑制同一切线重复使用 |
 | 横向位置行 | 2 s（最高 0.5 Hz） | 10 m | 中心线偏差、宽度和车道偏移持续相关，边界模式在道路内始终跳过 |
+| GNSS 后显示匹配 | 0.5 s（2 Hz，可独立配置） | 无 | 仅在导航解定稿后采样，转弯时可继续显示，与道路行是否接受无关 |
 | 下载与预取 | 覆盖范围触发 | 按地图边缘距离 | 缓存命中直接复用，禁止按观测频率发起网络请求 |
 
 - 唯一调度依据为已接受的状态时间和行程。首个合法传播可采样，之后按 `t - last_sample >= match_interval_s` 判断，允许微秒级时间容差。到期即记录实际采样时间，跳过缺失周期，禁止补发。使用真实时间差处理非整频 IMU 和插值分段，避免按 IMU 计数、GNSS 到达或墙钟触发。
@@ -325,24 +385,30 @@ $$Z=\begin{bmatrix}Z_p\\Z_\psi\end{bmatrix},\quad H=\begin{bmatrix}H_p\\H_\psi\e
 | 现有文件 | 计划改动 |
 |---|---|
 | `src/main.py`、`src/utility/config_loader.py` | 仅对现有 LC（internal、awesome_external）及 TC（internal）启用。external 仅做对齐、internal + off 仅输出 GNSS，显式启用道路融合时报告配置冲突。关闭时不导入地图依赖。参数写入 `man/manual.md` |
-| `src/core/ins/lc_integration.py`、`src/core/tc/tc_integration.py` | 构造时通过工厂取得独立生成器并注入 motion，传入成功传播标志、最近 GNSS 时间和预热计数。覆盖 rate、increment、插值和拆段路径 |
-| `src/core/motion/motion_manager.py` | `enabled` 纳入生成器存在条件，支持仅道路和仅匹配；复用 open/close、静止检测、抗差和注入。按 §6.1 生成、消费、提交，避免依赖 NHC 或 Odo 开关 |
+| `src/core/ins/lc_integration.py`、`src/core/tc/tc_integration.py` | 构造时通过工厂取得独立生成器并注入 motion，传入成功传播标志、最近 GNSS 时间和预热计数。覆盖 rate、increment、插值和拆段路径，按 §6.1 管理分段反馈和最终解定稿事件 |
+| `src/core/motion/motion_manager.py` | 负责动静互斥、运动约束反馈后的道路关联和约束注入。仅显示模式跳过道路观测生成，显示匹配交由最终解出口负责 |
 | `src/core/motion/motion_residuals.py` | `CONSTRAINT_SOURCES` 增加 osm，残差 info 记录行名、快照与关联 ID。空包和拒绝原因写道路诊断 |
 | `src/core/ins/constraints.py`、`src/core/ins/attitude.py` | 共享安装角旋转函数。LC/TC 估计器沿用现有 Joseph 更新和反馈 |
 | `src/core/ins/lc_stream.py`、`src/core/ins/lc_runner.py` | LcIntegration 增加 close，在流结束、异常、替换实例和批处理 finally 中释放资源 |
 | `src/core/tc/tc_degrade.py`、`src/core/tc/tc_integration.py` | 模式切换重取状态索引并清除匹配历史，reboot 重新初始化代次。复用 motion.close 关闭后台服务 |
+
+显示输出由 `src/core/ins/lc_stream.py`、`src/core/ins/lc_runner.py` 和 `src/core/tc/tc_stream.py` 对接最终解事件。普通运动、道路约束、显示匹配分别开关，显示端独立管理输出文件与窗口生命周期。
 
 ### 6.4 配置规划（拟定初值）
 
 ```yaml
 road:
   enabled: false                 # 缺省关闭，LC/TC 共用
+  constraint_enable: true         # GNSS 前局部关联及 INS 道路约束
+  display_match_enable: true      # 最终解定稿后独立匹配
+  display_interval_s: 0.5         # 显示采样，不控制约束
+  gnss_noise_adapt_enable: false  # 后续实验，默认沿用现有 GNSS 噪声
   source: overpass               # overpass | osmnx | local
   map_mode: auto                 # auto | offline | online
   local_path: ""                 # .osm/.xml/.pbf/.graphml 或 GMNS 目录
   bbox: null                     # [west,south,east,north] WGS84 deg
   place: ""                      # 可选地名，启动时解析范围
-  cache_dir: data/road_cache
+  cache_dir: road_data/cache
   snapshot_id: ""                # 指定后复用固定地图快照
   cache_max_age_days: 30          # 自动在线刷新参考，离线可固定使用
   overpass_url: https://overpass-api.de/api/interpreter
@@ -353,7 +419,7 @@ road:
   prefetch_margin_m: 300
   network_type: drive
   matcher: hmm                    # nearest 基线 | hmm
-  match_interval_s: 0.5          # 2 Hz，按传播时间采样
+  match_interval_s: 0.5          # GNSS 前约束关联周期，2 Hz
   candidate_k: 8
   min_radius_m: 15.0
   max_radius_m: 100.0
@@ -381,11 +447,17 @@ road:
   min_speed_mps: 3.0
   min_straight_length_m: 15.0
   max_heading_diff_deg: 20.0
+  turn_window_s: 2.0
+  max_turn_angle_deg: 15.0
+  resume_turn_angle_deg: 5.0
+  resume_yaw_rate_deg_s: 3.0
+  resume_straight_samples: 3
   max_yaw_rate_deg_s: 10.0
   junction_guard_m: 15.0
   map_position_std_m: 2.0
   width_std_m: 2.0
   default_lane_width_m: 3.5
+  estimate_missing_width: false  # 仅明确双向 unclassified/residential 缺宽时估计两车道总宽度
   heading_std_deg: 3.0
   weak_heading_std_deg: 10.0
   nis_gate_1d: 6.63
@@ -397,9 +469,11 @@ road:
 
 时间与行程参数统一在 `RoadConfig.from_config` 校验。时间间隔须有限且为正，两个观测间隔均须大于等于匹配间隔，行程门限有限且非负，`max_gap_s > match_interval_s`，`window_size >= min_match_streak >= 1`。频率由秒数换算，非整数倍间隔在首个满足条件的新包上生效。旧规划的统一更新间隔及距离字段若出现，提示迁移至两组分行参数，避免静默忽略。
 
-`matcher: nearest` 为点到线段的基线评估，正式闭环采用 HMM。`heading_enable/lateral_enable` 可分别打开，均关闭时执行纯匹配输出。`source: local` 要求实际路径或快照；`min_straight_length_m` 按相邻近共线段累积有效长度判定，`max_yaw_rate_deg_s` 使用安装角/零偏修正后的车体系转向角速度；`snapshot_id` 固定时禁止切换图。校验 bbox、速率、单位、枚举、噪声及正数阈值，配置冲突应报告具体字段。OSMnx 或 OSM2GMNS 缺失仅影响选中的功能。参数初值参考共享对话和论文，按实车精度/性能调参，尤其 TC 的预热数和失锁重捕获门限。
+`matcher: nearest` 为点到线段的基线评估，正式闭环采用 HMM。`road.enabled` 为总开关。`constraint_enable` 控制 GNSS 前的约束，`heading_enable/lateral_enable` 分别控制两行。两行均关闭时跳过约束端。`display_match_enable` 单独控制最终显示，`matched_track_path` 只写最终匹配。`display_interval_s` 和 `turn_window_s` 须为正，恢复角度和角速度阈值应小于各自禁用阈值，恢复样本数为正整数。`estimate_missing_width` 默认 `false`；仅当宽度缺失、`highway` 明确为 `unclassified` 或 `residential` 且 `oneway=no`（明确双向）时，按 `2 * default_lane_width_m` 估计两车道总宽度，其他道路、单向道路或未明确双向的道路仍跳过横向行。在当前 `lateral_mode: boundary` 配置下，估计宽度在基础横向方差 `map_position_std_m² + width_std_m²` 上增加 `default_lane_width_m²` 额外方差，并记录 `lateral:estimated_width`；航向行不因该字段启用宽度估计。`source: local` 要求实际路径或快照；`min_straight_length_m` 按相邻近共线段累积有效长度判定，`max_yaw_rate_deg_s` 使用安装角/零偏修正后的车体系转向角速度；`snapshot_id` 固定时禁止切换图。校验 bbox、速率、单位、枚举、噪声及正数阈值，配置冲突应报告具体字段。OSMnx 或 OSM2GMNS 缺失仅影响选中的功能。参数初值参考共享对话和论文，按实车精度/性能调参，尤其 TC 的预热数和失锁重捕获门限。
 
 ### 6.5 诊断输出
+
+记录 `phase=pre_gnss_constraint` 和 `phase=final_display`，分别保留关联边与最终显示边、各自输入时刻和快照、GNSS 接受状态。航向行记录窗口累计转角、角速度、航向差、禁用状态和恢复计数。原始导航解用于精度评估，显示轨迹用于道路和车道归属评估。
 
 逐窗口统计有效传播时长、匹配尝试数、有效匹配数、各行提议与接受数、Joseph 注入次数及相邻接受间隔。实测频率用计数除以有效时长，零时长标记不可用，联合更新按两行、一次注入计。区分时间未到、行程不足、无图、歧义、死区、NIS 拒绝和重复历元。
 
@@ -416,10 +490,16 @@ road:
 | 3 | [ ] `road_routing.py`, `ubodt.py`, `road_matcher.py`, `road_trajectory.py` | `test_road_routing.py`：同边 offset 差、合法跨边、单行反向不可达、禁止/唯一允许转向、UBODT 与 Dijkstra 距离等价；`test_road_matcher.py`：平行路、交叉口、匝道、桥上/桥下、无候选、时间跳变、在线无未来数据；`test_road_trajectory.py`：路径顺序、首尾截取、断段、输出 |
 | 4 | [ ] `road_constraint.py` 优先航向，随后横向边界/中心线及联合模型 | `test_road_constraint.py`：按实际 feedback 有限差分校验每个 H 块、角度环绕、杆臂正负、安装角、NIS、位置死区无量测、方向不可信只更新相应行；15 维/可选参数/TC 动态维数全覆盖 |
 | 5a | [ ] `src/stream/road_sensor.py`、`src/stream/factory.py`、`src/core/data_types.py` 和 `road_manager.py` | `test_road_stream.py` 经工厂生成单载荷 road 包，验证禁用、缺图、纯匹配、过期快照、GNSS 掩码、重复时间、无附加线程和 EOF 等待；`test_road_schedule.py` 验证 §6.2 示例、低速行程限制、单行拒绝独立计时、断档无补发和配置非法值 |
-| 5b | [ ] `road_manager.py`, `road_diagnostics.py` 与第六节调度/生命周期/配置接入 | `test_road_integration.py`：关闭默认与原导航对照、仅道路开关生效、LC/TC `Z-Hx`、原有约束与道路同历元一次反馈、GNSS/IMU 插值重复时刻只更新一次、失败继续传播、异步地图覆盖切换、重初始化与资源关闭。LC/TC 更新次数以现有诊断标识核验 |
+| 5b | [ ] `road_manager.py`, `road_diagnostics.py` 与第六节调度/生命周期/配置接入 | `test_road_integration.py`：关闭默认与原导航对照、仅道路开关生效、LC/TC `Z-Hx`、普通运动、道路及 GNSS 各自仅对成功更新反馈一次，定稿后只显示一次、GNSS/IMU 插值重复时刻只更新一次、失败继续传播、异步地图覆盖切换、重初始化与资源关闭。LC/TC 更新次数以现有诊断标识核验 |
 | 6 | [ ] 真实车载实验、性能测试和消融；实现 via-way 限制等补充 | `test_road_regression.py` 及固定地图快照回放：断网结果可复现、轨迹准确率、定位/航向变化、错误道路锁定率、重捕获耗时、候选/路由延迟与内存表现；必要时针对性优化 UBODT |
 
-频率验收使用固定地图和确定性合成观测，在 [0, 60 s) 的 100 Hz 成功传播序列上从 t=0 首采样。按 §6.2 的理想条件，两行首个可用时刻为 1 s，应得到 120 个道路包、59 次航向接受、30 次横向接受、59 次道路 Joseph 注入。分别插入重复时间、GNSS 分段、拒绝传播及非均匀 IMU 间隔，检查每个包只消费一次、每行间隔满足下限。用真实 LC/TC 入口核对 `SensorData.road → update_kind="osm" → feedback` 的时间戳、行标签和次数。纯匹配模式与关闭道路模式在同一输入下的导航状态和 P 应一致。
+**调度与转向专项验收**
+
+- 用事件序列验证运动时 Odo → NHC → 道路约束 → GNSS → 最终显示，静止时 ZUPT/ZARU 与 NHC 互斥。覆盖只有里程计、只有 NHC、无普通约束、GNSS 拒绝或掩码、同历元重试与插值分段。
+- 构造 GNSS 前后最优路段不同的平行路场景。约束使用先验关联，最终匹配随 GNSS 后验切换。切换显示开关时，导航状态、P、道路注入次数和 GNSS 权重应一致。缺少车道几何时核对道路级降级与空车道编号。
+- 以 8°/s 连续转向 2 s 验证累计 16° 触发禁用。另测瞬时急转、S 弯、359°→1°、恰好达到阈值、转弯结束后的连续恢复、静止及断档。禁用期间航向行接受数为零，横向行按自身质量判断，显示仍可工作。
+
+频率验收使用固定地图和确定性合成观测，在 [0, 60 s) 的 100 Hz 成功传播序列上从 t=0 首采样。以已积满直行时间窗且普通约束预热完成为前提，按 §6.2 的理想条件，两行首个可用时刻为 1 s，应得到 120 个道路包、59 次航向接受、30 次横向接受、59 次道路 Joseph 注入。显示周期也设为 0.5 s 且各采样时刻均有定稿解时，另得到 120 次显示尝试。冷启动须单测转角窗口预热。分别插入重复时间、GNSS 分段、拒绝传播及非均匀 IMU 间隔，检查每个包只消费一次、每行间隔满足下限。用真实 LC/TC 入口核对 `SensorData.road → update_kind="osm" → feedback` 的时间戳、行标签和次数。纯匹配模式与关闭道路模式在同一输入下的导航状态和 P 应一致。
 
 验证命令（实施时文件创建后运行）：`python -m pytest tests/road -q`，之后 `python -m pytest tests -q`；导航入口使用现有 `python src/main.py <配置文件>`，针对 LC 与 TC 选择项目已有车载数据及配置进行回放。功能关闭需通过已有回归测试；地图下载验证作为独立集成测试，普通测试无需网络。
 
@@ -435,11 +515,13 @@ $$H_{:,i}^{FD}=-\frac{r(x\oplus\epsilon e_i)-r(x\oplus(-\epsilon e_i))}{2\epsilo
 
 | 实验 | 配置与目的 |
 |---|---|
-| LC / RTD-TC 基线 | `road.enabled=false`，原有算法 |
-| 只匹配 | `road.enabled=true`，两类约束关闭；比较 nearest 与 HMM，检验路径和候选数据 |
+| LC / SPP-TC / RTD-TC 基线 | `road.enabled=false`，原有算法 |
+| 只匹配 | 开启总开关和显示，关闭 `constraint_enable`，比较 nearest 与 HMM 的最终显示路径 |
 | OSM-Yaw | 仅航向更新，验证航向漂移、零偏估计和横向误差 |
 | OSM-Pos | 仅横向更新，对照 boundary/centerline，检验非中心车道偏差 |
 | OSM-Yaw-Pos | 双约束与独立行门控，评估联合效果 |
+| 仅约束 | 开启约束、关闭显示，与同配置开启显示的结果对照，验证显示不回灌 |
+| GNSS 噪声优化（后续） | 保持道路约束一致，仅切换自适应调权，比较 GNSS 新息、误拒率及导航误差 |
 | OSM + 既有 NHC/Odo/Robust | 评估完整组合；若已有独立 AI 虚拟速度实验，按同样配置作为扩展对照 |
 
 评估指标：道路正确匹配率（有标注时）、路径 edge 序列/路径长度、投影距离、GNSS 遮挡段的横向与沿路误差、水平 RMS/95% 分位、航向 RMS、可用率/错误锁路率、协方差一致性/NIS、重新捕获时间。使用人工合成道路加速度/路线测试，随后选真实车辆路段和有参考的 GNSS 中断、平行道路、路口、弯道、立交场景。记录地图读取/匹配延迟、CPU、内存和 UBODT 大小；以 100 Hz IMU 传播不中断、2 Hz 匹配满足时序预算为初始性能目标。

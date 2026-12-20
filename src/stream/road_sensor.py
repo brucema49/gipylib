@@ -4,21 +4,71 @@
 """
 from __future__ import annotations
 
-from src.core.data_types import SensorData
+import math
+
+import numpy as np
+
+from src.core.data_types import ImuMeasurement, SensorData
 from src.core.road.road_manager import RoadConstraintManager
 from src.core.road.road_types import RoadEpochContext, RoadMeasurement, RoadRow
+
+
+def _snapshot(values: np.ndarray) -> np.ndarray:
+    result = np.array(values, dtype=np.float64, copy=True)
+    result.setflags(write=False)
+    return result
 
 
 class RoadObservationGenerator:
     def __init__(self, manager: RoadConstraintManager):
         self.manager = manager
+        self._generation = 0
 
     def open(self) -> None:
         self.manager.open()
 
     def generate(self, context: RoadEpochContext) -> SensorData | None:
-        """接入 SensorData.road 后，在这里封装本历元的 RoadMeasurement。"""
-        raise NotImplementedError("待接入 SensorData.road 和同步道路采样")
+        """未采样返回 None。已采样的空行包仍携带匹配状态及原因。"""
+        measurement = self.manager.sample(context)
+        if measurement is None:
+            return None
+        if (measurement.generation != context.generation
+                or measurement.timestamp != context.timestamp):
+            raise ValueError("road measurement does not belong to this epoch")
+        return SensorData(tag="road", road=measurement)
+
+    def generate_from_imu(
+        self, estimator, imu: ImuMeasurement, *, is_static: bool,
+        meas_count: int, last_gnss_update_time: float | None = None,
+    ) -> SensorData | None:
+        """LC/TC 在真实传播完成后、运动量测更新前调用一次。"""
+        state = estimator.state
+        if (not estimator.ins_update.last_update_accepted
+                or not math.isclose(state.timestamp, imu.timestamp, rel_tol=0, abs_tol=1e-6)):
+            return None
+
+        # 仅截取所需的 6 或 9 维子块，保留位置、姿态和杆臂间的互协方差。
+        si = estimator.si
+        offsets = [si.pos, si.att]
+        if si.has_imu_leverarm():
+            offsets.append(si.imu_leverarm)
+        indices = [i for start in offsets for i in range(start, start + 3)]
+        covariance = estimator.P[np.ix_(indices, indices)]
+        covariance.setflags(write=False)
+        return self.generate(RoadEpochContext(
+            generation=self._generation,
+            timestamp=float(state.timestamp),
+            pos_e=_snapshot(state.pos_e),
+            vel_e=_snapshot(state.vel_e),
+            C_b_e=_snapshot(state.C_b_e),
+            imu_angle=_snapshot(state.imu_angle),
+            imu_leverarm=_snapshot(state.imu_leverarm),
+            covariance=covariance,
+            gyro_rad_s=_snapshot((imu.rate_view().gyro - state.gyro_bias) / (1 + state.gyro_scale)),
+            is_static=is_static,
+            meas_count=meas_count,
+            last_gnss_update_time=last_gnss_update_time,
+        ))
 
     def commit(
         self, measurement: RoadMeasurement, accepted_rows: tuple[RoadRow, ...]
@@ -27,6 +77,7 @@ class RoadObservationGenerator:
 
     def reset(self, reason: str) -> None:
         self.manager.reset(reason)
+        self._generation += 1
 
     def close(self) -> None:
         self.manager.close()

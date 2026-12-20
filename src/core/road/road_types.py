@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Mapping
 
@@ -68,6 +69,14 @@ class TurnRestriction:
     to_edge: str
     restriction: str
 
+    @property
+    def is_only(self) -> bool:
+        return self.restriction.lower().startswith("only_")
+
+    @property
+    def is_prohibitory(self) -> bool:
+        return self.restriction.lower().startswith("no_")
+
 
 @dataclass(frozen=True)
 class RoadGraph:
@@ -77,12 +86,45 @@ class RoadGraph:
     edges: Mapping[str, RoadEdge]
     restrictions: tuple[TurnRestriction, ...]
     outgoing_ids: Mapping[int, tuple[str, ...]]
+    metadata: Mapping[str, str] = field(default_factory=dict)
 
     def outgoing(self, node_id: int) -> tuple[RoadEdge, ...]:
         return tuple(self.edges[key] for key in self.outgoing_ids.get(node_id, ()))
 
     def allows_turn(self, from_edge: str, to_edge: str) -> bool:
-        raise NotImplementedError("待实现有向边连通性和转向限制检查")
+        incoming = self.edges.get(from_edge)
+        outgoing = self.edges.get(to_edge)
+        if incoming is None or outgoing is None or incoming.target_id != outgoing.source_id:
+            return False
+
+        via_node = incoming.target_id
+        matching = tuple(
+            item for item in self.restrictions
+            if item.from_edge == from_edge and item.via_node == via_node
+        )
+        if any(item.is_prohibitory and item.to_edge == to_edge for item in matching):
+            return False
+
+        only = tuple(item for item in matching if item.is_only)
+        if only and not any(item.to_edge == to_edge for item in only):
+            return False
+
+        # Unknown restriction kinds are not safe to treat as an allowed turn.
+        if any(not item.is_prohibitory and not item.is_only for item in matching):
+            return False
+        return True
+
+    @property
+    def edge_projection_index(self) -> Mapping[str, tuple[LonLat, ...]]:
+        """Stable geometry lookup used by later projection/index builders."""
+
+        return {edge_id: self.edges[edge_id].geometry_lonlat for edge_id in self.edges}
+
+    @property
+    def projection_index(self) -> Mapping[str, tuple[LonLat, ...]]:
+        """Backward-compatible alias for the edge projection lookup."""
+
+        return self.edge_projection_index
 
 
 @dataclass(frozen=True)
@@ -116,7 +158,7 @@ class RoadEpochContext:
     """传播后的只读输入。构造方负责复制数组或提供只读视图。
 
     covariance 按 ECEF 位置、ECEF 姿态误差、可选 FRD 杆臂排列，
-    提取时保留交叉项。角速度为已换算为速率的机体系数据。
+    提取时保留交叉项。角速度为已经过零偏和比例因子补偿的机体系速率。
     """
 
     generation: int
@@ -176,6 +218,8 @@ class RoadMeasurement:
 
     行标签、目标值、方差一一对应。横向单位为 m，航向单位为 rad。
     时间戳和地图版本直接取自 match，避免复制时发生不一致。
+    转角诊断字段使用度；``heading_blocked`` 只表示航向行被转角滞回锁定，
+    不表示横向行被拒绝。
     """
 
     generation: int
@@ -189,6 +233,45 @@ class RoadMeasurement:
     normal_en: EastNorth | None
     half_width_m: float | None
     lateral_mode: Literal["boundary", "centerline"]
+    turn_angle_deg: float | None = None
+    yaw_rate_deg_s: float | None = None
+    heading_diff_deg: float | None = None
+    heading_blocked: bool = False
+    straight_samples: int = 0
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.timestamp):
+            raise ValueError("road timestamp must be finite")
+        if self.eligible_rows not in ((), ("lateral",), ("heading",), ("lateral", "heading")):
+            raise ValueError("invalid road row order")
+        if len(self.targets) != len(self.eligible_rows) or len(self.variances) != len(self.targets):
+            raise ValueError("road rows, targets and variances must have equal lengths")
+        if not all(math.isfinite(value) for value in self.targets):
+            raise ValueError("road targets must be finite")
+        if not all(math.isfinite(value) and value > 0 for value in self.variances):
+            raise ValueError("road variances must be finite and positive")
+        if self.turn_angle_deg is not None and (
+            not math.isfinite(self.turn_angle_deg) or self.turn_angle_deg < 0
+        ):
+            raise ValueError("road turn_angle_deg must be finite and nonnegative")
+        for name, value in (
+            ("yaw_rate_deg_s", self.yaw_rate_deg_s),
+            ("heading_diff_deg", self.heading_diff_deg),
+        ):
+            if value is not None and not math.isfinite(value):
+                raise ValueError(f"road {name} must be finite when provided")
+        if not isinstance(self.heading_blocked, bool):
+            raise ValueError("road heading_blocked must be bool")
+        if type(self.straight_samples) is not int or self.straight_samples < 0:
+            raise ValueError("road straight_samples must be a nonnegative integer")
+        if self.eligible_rows:
+            if (not self.snapshot_id or self.match.candidate is None
+                    or self.segment_lonlat is None or self.frame is None or self.normal_en is None):
+                raise ValueError("road rows require a matched segment and local frame")
+            if self.match.status != "matched" and not (
+                self.match.status == "ambiguous" and self.eligible_rows == ("heading",)
+            ):
+                raise ValueError("road rows incompatible with match status")
 
     @property
     def timestamp(self) -> float:

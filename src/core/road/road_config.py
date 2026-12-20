@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+import math
 
 from .road_types import BoundingBox
 
@@ -13,12 +14,16 @@ from .road_types import BoundingBox
 @dataclass(frozen=True)
 class RoadConfig:
     enabled: bool = False
+    constraint_enable: bool = True
+    display_match_enable: bool = True
+    display_interval_s: float = 0.5
+    gnss_noise_adapt_enable: bool = False
     source: str = "overpass"
     map_mode: str = "auto"
     local_path: str = ""
     bbox: BoundingBox | None = None
     place: str = ""
-    cache_dir: str = "data/road_cache"
+    cache_dir: str = "road_data"
     snapshot_id: str = ""
     cache_max_age_days: int = 30
     overpass_url: str = "https://overpass-api.de/api/interpreter"
@@ -57,11 +62,17 @@ class RoadConfig:
     min_speed_mps: float = 3.0
     min_straight_length_m: float = 15.0
     max_heading_diff_deg: float = 20.0
+    turn_window_s: float = 2.0
+    max_turn_angle_deg: float = 15.0
+    resume_turn_angle_deg: float = 5.0
+    resume_yaw_rate_deg_s: float = 3.0
+    resume_straight_samples: int = 3
     max_yaw_rate_deg_s: float = 10.0
     junction_guard_m: float = 15.0
     map_position_std_m: float = 2.0
     width_std_m: float = 2.0
     default_lane_width_m: float = 3.5
+    estimate_missing_width: bool = False
     heading_std_deg: float = 3.0
     weak_heading_std_deg: float = 10.0
     nis_gate_1d: float = 6.63
@@ -70,6 +81,89 @@ class RoadConfig:
     matched_track_path: str = ""
     diagnostics_path: str = ""
 
+    def __post_init__(self) -> None:
+        if self.gnss_noise_adapt_enable:
+            raise ValueError(
+                "road.gnss_noise_adapt_enable is reserved and must be false"
+            )
+
     @classmethod
     def from_config(cls, config: dict) -> RoadConfig:
-        raise NotImplementedError("待实现 road 配置解析和字段校验")
+        from src.utility.config_loader import _parse_bool
+
+        section = config.get("road", {})
+        if not isinstance(section, dict):
+            raise ValueError("road must be a mapping")
+        enabled = _parse_bool(section.get("enabled", False), "road.enabled")
+        if "gnss_noise_adapt_enable" in section and _parse_bool(
+            section["gnss_noise_adapt_enable"], "road.gnss_noise_adapt_enable"
+        ):
+            raise ValueError(
+                "road.gnss_noise_adapt_enable is reserved and must be false"
+            )
+        if not enabled:
+            return cls()
+
+        values = dict(section)
+        known = {field.name: field.default for field in fields(cls)}
+        for key, value in values.items():
+            if key not in known:
+                raise ValueError(f"unknown road.{key}")
+            default = known[key]
+            if isinstance(default, bool):
+                values[key] = _parse_bool(value, f"road.{key}")
+            elif key == "bbox":
+                if value is None:
+                    continue
+                if (not isinstance(value, (tuple, list)) or len(value) != 4
+                        or not all(type(v) in (int, float) and math.isfinite(v) for v in value)):
+                    raise ValueError("road.bbox requires [west, south, east, north]")
+                west, south, east, north = value
+                if not (-180 <= west < east <= 180 and -90 <= south < north <= 90):
+                    raise ValueError("invalid road.bbox bounds")
+                values[key] = BoundingBox(*value)
+            elif isinstance(default, str):
+                if not isinstance(value, str):
+                    raise ValueError(f"road.{key} must be a string")
+            elif isinstance(default, int) and type(value) is not int:
+                raise ValueError(f"road.{key} must be an integer")
+            elif type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"road.{key} must be finite and nonnegative")
+
+        road = cls(**values)
+        for key, choices in {
+            "source": ("overpass", "osmnx", "local"),
+            "map_mode": ("auto", "offline", "online"),
+            "matcher": ("nearest", "hmm"),
+            "transition_model": ("distance_diff", "fmm_ratio"),
+            "lateral_mode": ("boundary", "centerline"),
+        }.items():
+            if getattr(road, key) not in choices:
+                raise ValueError(f"road.{key} must be one of {choices}")
+        if road.match_interval_s <= 0 or road.max_gap_s <= road.match_interval_s:
+            raise ValueError("require 0 < road.match_interval_s < road.max_gap_s")
+        if road.display_interval_s <= 0:
+            raise ValueError("road.display_interval_s must be positive")
+        for key in ("heading_interval_s", "lateral_interval_s"):
+            if getattr(road, key) < road.match_interval_s:
+                raise ValueError(f"road.{key} must be >= road.match_interval_s")
+        if not 1 <= road.min_match_streak <= road.window_size:
+            raise ValueError("require 1 <= road.min_match_streak <= road.window_size")
+        for key in ("map_position_std_m", "heading_std_deg", "weak_heading_std_deg",
+                    "candidate_k", "transition_beta_m", "match_position_sigma_m",
+                    "match_heading_sigma_deg", "nis_gate_1d", "nis_gate_2d",
+                    "default_lane_width_m", "turn_window_s", "max_turn_angle_deg",
+                    "max_yaw_rate_deg_s"):
+            if getattr(road, key) <= 0:
+                raise ValueError(f"road.{key} must be positive")
+        if not 0 <= road.resume_turn_angle_deg < road.max_turn_angle_deg:
+            raise ValueError(
+                "road.resume_turn_angle_deg must be >= 0 and < road.max_turn_angle_deg"
+            )
+        if not 0 <= road.resume_yaw_rate_deg_s < road.max_yaw_rate_deg_s:
+            raise ValueError(
+                "road.resume_yaw_rate_deg_s must be >= 0 and < road.max_yaw_rate_deg_s"
+            )
+        if road.resume_straight_samples < 1:
+            raise ValueError("road.resume_straight_samples must be positive")
+        return road

@@ -1,6 +1,6 @@
 """传感器工厂。"""
 from queue import Queue
-from typing import List
+from typing import TYPE_CHECKING, List
 
 from src.core.thread_control import ThreadControl
 from src.stream.base import BaseSensor
@@ -10,9 +10,38 @@ from src.stream.awesome_sensor import AwesomeGnssSensor, AwesomeImuSensor
 from src.stream.gnss_time_mask import GnssMaskPolicy
 from src.stream.odometer_sensor import OdometerSensor
 
+if TYPE_CHECKING:
+    from src.core.road.road_manager import MatchProvider
+    from src.stream.road_sensor import RoadObservationGenerator
+
 
 class SensorFactory:
     """根据配置创建传感器实例列表。"""
+
+    @staticmethod
+    def create_road_generator(
+        config: dict, *, match_provider: "MatchProvider | None" = None
+    ) -> "RoadObservationGenerator | None":
+        """每个导航解算实例独享一个同步生成器，单独于文件读取线程。"""
+        if "road" not in config:
+            return None
+        from src.core.road.road_config import RoadConfig
+
+        road = RoadConfig.from_config(config)
+        if not road.enabled:
+            return None
+        mode = config.get("ins", {}).get("enabled")
+        source = config.get("gnss", {}).get("gnss_source")
+        if (mode, source) not in (
+            ("lc", "internal"), ("lc", "awesome_external"), ("tc", "internal")
+        ):
+            raise ValueError("road.enabled requires internal LC/TC or awesome_external LC")
+
+        from src.core.road.road_manager import RoadConstraintManager
+        from src.stream.road_sensor import RoadObservationGenerator
+
+        manager = RoadConstraintManager(road, mode=mode, match_provider=match_provider)
+        return RoadObservationGenerator(manager)
 
     @staticmethod
     def create_sensors(config: dict,

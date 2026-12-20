@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import asdict, dataclass, field
 from typing import Optional
 
@@ -22,7 +23,7 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-CONSTRAINT_SOURCES = ("nhc", "zupt", "zaru")
+CONSTRAINT_SOURCES = ("nhc", "zupt", "zaru", "osm")
 
 
 @dataclass
@@ -46,16 +47,18 @@ class ConstraintResidualSnapshot:
     def as_record(self) -> dict:
         """转成可 JSON 序列化的字典（数组降为 list）。"""
         def enc(a):
-            return None if a is None else np.asarray(a).tolist()
+            if a is None:
+                return None
+            return _json_safe(np.asarray(a).tolist())
 
-        return {
+        return _json_safe({
             "timestamp": float(self.timestamp),
             "source": self.source,
             "v_prior": enc(self.v_prior),
             "std_res": enc(self.std_res),
             "v_posterior": enc(self.v_posterior),
             "info": dict(self.info),
-        }
+        })
 
 
 class ConstraintResidualLog:
@@ -103,7 +106,8 @@ class ConstraintResidualLog:
         if len(bucket) > self.max_history:
             del bucket[: len(bucket) - self.max_history]
         if self._dump is not None:
-            self._dump.write(json.dumps(snapshot.as_record()) + "\n")
+            self._dump.write(json.dumps(
+                snapshot.as_record(), ensure_ascii=False, allow_nan=False) + "\n")
 
     # ---- 查询 ----
 
@@ -132,3 +136,22 @@ def standardized_residual(v_prior: np.ndarray, H: np.ndarray,
     """标准化残差 ``|v_i| / sqrt(Q_ii)``, ``Q = H P Hᵀ + R``。"""
     Q = H @ P @ H.T + R
     return np.abs(np.asarray(v_prior)) / np.sqrt(np.diag(Q) + 1e-12)
+
+
+def _json_safe(value):
+    """Convert nested numeric values to strict-JSON-safe primitives."""
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, np.generic):
+        return _json_safe(value.item())
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    return number if math.isfinite(number) else None
