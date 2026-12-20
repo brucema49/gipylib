@@ -476,6 +476,45 @@ NHC（非完整性约束）利用车辆运动学假设（车轮不侧滑、不�
 | `imu_angle_std` | [float, float] | `[10, 10]` | deg | IMU 安装角初始标准差 [pitch, yaw] | `imu_angle_std` |
 | `imu_leverarm_std` | [float, float, float] | `[1, 1, 1]` | m | IMU 杆臂初始标准差 | `imu_leverarm_std` |
 
+### 4.9.1 车辆安装外参 `vehicle_extrinsics`
+
+> 仅在显式 `enabled: true` 且 `ins.enabled` 为 `lc`/`tc` 时启用。启用后 NHC 与里程计使用状态中的 $R_b^v$（SO(3)）及固定杆臂，替代 `initial_imu_angle` / `initial_imu_leverarm` 构造的二维旋转；默认关闭时既有行为不变。与 `evaluate_imu_angle` 同时开启会在配置校验时报错。
+
+| 字段 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `enabled` | bool | `false` | 启用车辆外参状态块 |
+| `rotation_model` | str | `"so3"` | `so3`（3 维左乘误差）或 `pitch_yaw`（2 维局部残差） |
+| `estimate_rotation` | bool | `false` | 估计 $R_b^v$（状态块维度 3/2） |
+| `estimate_leverarm` | bool | `false` | 估计车辆参考点杆臂 $l^b$（3 维） |
+| `initial_rotation_rpy_deg` | [roll,pitch,yaw] | `[0,0,0]` | 初始 $R_b^v$ 先验（度） |
+| `rotation_std_deg` | list | so3 `[30,30,60]` / pitch_yaw `[5,20]` | 初始标准差，必须为有限正数 |
+| `initial_leverarm_b_m` | 3 向量 | `[0,0,0]` | 固定杆臂初值（m） |
+| `leverarm_std_m` | 3 向量 | `[0.5,0.5,0.5]` | 杆臂误差初始标准差（m） |
+| `rotation_psd_rad2_s` / `leverarm_psd_m2_s` | float | `0.0` | 过程噪声 PSD，默认 0（常值外参） |
+| `max_rotation_step_deg` | float | `1.0`（pitch_yaw `5.0`） | 单次更新旋转步长上限，超限自动放大 R |
+| `max_leverarm_step_m` | float | `0.02` | 单次更新杆臂步长上限 |
+| `calibration_window_s` | float | `30.0` | 外参可观测性滑动窗口（s） |
+| `gnss_health_window_s` | float | `2.0` | 距上次 GNSS 更新超过此值即冻结外参增益（s） |
+| `calibration_min_speed_mps` | float | `3.0` | 旋转可观测所需最小速度信号（m/s） |
+| `calibration_min_angular_rate_rad_s` | float | `0.05` | 杆臂可观测所需最小角速率（rad/s） |
+| `minimum_samples` / `release_steps` | int | `3` / `3` | 最少样本数与增益放开步数 |
+| `diagnostics_path` | str | `""` | 可选 JSONL 外参可观测性诊断文件 |
+
+### 4.9.2 GNSS 抗差 `robust`
+
+| 字段 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `enabled` | bool | `false` | 关闭时与历史基线逐位一致 |
+| `method` | int/str | `0` | `0 none` / `1 q-IGG3` / `2 IGG3` / `3 Huber` / `4 median` / `5 MAD` / `6 GLM` / `7 MAD-GLM`，支持 `"igg3"` 别名 |
+| `sources` | list | `["gnss"]` | 生效来源；LC 只有 `gnss`，motion 可选 `nhc/zupt/zaru/odometer` |
+| `stage_defaults` | dict | `{}` | 按阶段覆盖方法：`tc/lc/initialization/standalone/motion`；值同样受 method 校验 |
+| `failure_policy` | str | `"reject"` | 迭代不收敛时 `reject` 或 `nominal`（回退名义 R） |
+| `max_inflation` | float | `1e6` | 单行 R 最大膨胀倍数（有限且 ≥1） |
+| `iterative_ekf.max_iterations` | int | `10` | 外层迭代上限（正整数） |
+| `iterative_ekf.state_tolerance` / `weight_tolerance` | float | `1e-4` | 收敛阈值（有限正数） |
+| `parameters.*` | dict | 见代码 | Huber `c`、IGG3 `c0/c1`、MAD `min_samples`、`madr_glm` 的 `min_samples/mad_min_samples/em_max_iterations/em_tolerance/max_row_inflation/mad_k/downweight_trigger/adaptive_pool_threshold` 等 |
+| `innovation_monitor` | dict | 关闭 | `enabled` / `stages` / `output_csv`，逐观测记录创新与最终状态 |
+
 ### 4.10 初始协方差
 
 > 单滤波协方差 P_0，维度 = StateIndex.dim（默认 15，可选扩展）。

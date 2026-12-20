@@ -142,6 +142,9 @@ class TcIntegration:
         self.motion = MotionConstraintManager(
             config, nhc_warmup=int(ins_cfg.get("nhc_warmup", 30)))
         self.motion.open()
+        ext_cfg = (config or {}).get("vehicle_extrinsics", {}) or {}
+        self._gnss_health_window_s = float(
+            ext_cfg.get("gnss_health_window_s", 2.0))
         # 兼容旧命名的只读视图
         self.nhc_enable = self.motion.nhc_enable
         self.zupt_enable = self.motion.zupt_enable
@@ -1789,6 +1792,9 @@ class TcIntegration:
 
         # 创建估计器 + 量测构造器
         self._est = TcEstimator(init_state, init_P, self._cfg, self._mode)
+        initialize = getattr(self.motion, "initialize_estimator", None)
+        if initialize is not None:
+            initialize(self._est)
         self._meas_builder = self._build_measurement_builder()
         # 用 SPP 钟差初始化 direct clk estimate (加速收敛, 否则需 150s+ 收敛)
         si = self._est.si
@@ -2099,13 +2105,28 @@ class TcIntegration:
             "retry_satellites": retry_satellites,
             "retry_builder": retry_builder,
         } if retry_groups and retry_builder is not None else {})
+        tc_update_snapshot = self._est.snapshot_update_state()
+        monitor_context = {
+            "timestamp": t_gnss, "epoch_id": t_gnss, "mode": mode,
+            "attempt_id": f"tc:{mode}:{t_gnss:.6f}",
+            "defer_monitor_finalization": True,
+        }
         if trace_builder is None:
             feedback_x = self._est.tc_meas_update(
-                v, H, R, source=mode, **retry_kw)
+                v, H, R, source=mode,
+                observations=info.get("observations"),
+                monitor_context=monitor_context, **retry_kw)
         else:
             feedback_x = self._est.tc_meas_update(
-                v, H, R, source=mode, trace=trace_builder, **retry_kw)
+                v, H, R, source=mode, trace=trace_builder,
+                observations=info.get("observations"),
+                monitor_context=monitor_context, **retry_kw)
         if feedback_x is None:
+            finalize_monitor = getattr(
+                self._est, "finalize_tc_monitor", None)
+            if finalize_monitor is not None:
+                finalize_monitor(status="rejected_gate",
+                                 fallback_reason="postfit_gate")
             reject_info = dict(info)
             reject_info["postfit_norm"] = float(
                 np.linalg.norm(np.asarray(v) - H @ pre_x))
@@ -2275,8 +2296,13 @@ class TcIntegration:
                     f"TC pos_jump_reject (mode={mode}, t={t_gnss:.3f}): "
                     f"jump={pos_jump:.2f}m > 30m, false fix suspected, "
                     f"reset ambiguity & rollback")
-                # 回滚位置 (恢复更新前状态)
-                self._est.state.pos_e = pre_update_pos
+                # 事务回滚: tc_meas_update 已完成反馈, 恢复所有被修改的
+                # INS/GNSS 状态与协方差, 并把监控记录结算为 rejected
+                restore = getattr(self._est, "restore_update_state", None)
+                if restore is not None:
+                    restore(tc_update_snapshot)
+                else:
+                    self._est.state.pos_e = pre_update_pos
                 # 重置模糊度 (清空 stored, 放大 P 对角线, 清零交叉项)
                 if si.has_ambiguity():
                     self._est._N_stored[:] = 0.0
@@ -2287,6 +2313,11 @@ class TcIntegration:
                         self._est.P[si.amb_start + k, si.amb_start + k] = 100.0 ** 2
                 self._amb_fixed = False
                 self._ambiguity.reset()
+                finalize_monitor = getattr(
+                    self._est, "finalize_tc_monitor", None)
+                if finalize_monitor is not None:
+                    finalize_monitor(status="rejected_rollback",
+                                     fallback_reason="position_jump")
                 # 不降级: 回滚位置 + 重置模糊度即可, 降级到 imu_only 更危险
                 self._emit_final_measurement_trace(
                     trace_builder, status="rejected_rollback", accepted=False,
@@ -2297,6 +2328,9 @@ class TcIntegration:
 
         self._last_meas_pos = self._est.state.pos_e.copy()
         self._last_gnss_update_accepted = True
+        finalize_monitor = getattr(self._est, "finalize_tc_monitor", None)
+        if finalize_monitor is not None:
+            finalize_monitor(status="accepted")
         self.last_gnss_update_time = float(t_gnss)
         setter = getattr(
             getattr(self, "motion", None),
@@ -2928,8 +2962,13 @@ class TcIntegration:
         调度逻辑已抽出到 ``MotionConstraintManager``（与松组合 ``LcIntegration``
         共用同一份实现），这里只负责调用后的反馈与状态标记。
         """
+        last_gnss = self.last_gnss_update_time
+        gnss_health = (last_gnss is not None
+                       and 0.0 <= float(imu.timestamp) - last_gnss
+                       <= self._gnss_health_window_s)
         applied = self.motion.apply_constraints(
-            imu, self._est, meas_count=self._meas_count)
+            imu, self._est, meas_count=self._meas_count,
+            gnss_health=gnss_health)
 
         if applied:
             self._est.feedback()

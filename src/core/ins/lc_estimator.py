@@ -20,8 +20,30 @@ from src.core.ins.earth_param import cal_Ce2n, ecef2llh
 from src.core.ins.ins_update import InsUpdate
 from src.core.ins.state_index import StateIndex
 from src.core.ins.transfer_matrix import TransferMatrix, rodrigues, skew
+from src.core.motion.vehicle_extrinsics import (
+    inject_rotation,
+    rotation_from_pitch_yaw,
+)
+from src.core.robust.robust_estimator import (
+    build_innovation_monitor,
+    build_robust_estimator,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _so3_left_jacobian(rotation_vector):
+    """SO(3) 左雅可比 (用于外参反馈后的协方差重参数化)。"""
+    rotation_vector = np.asarray(rotation_vector, dtype=np.float64)
+    angle = float(np.linalg.norm(rotation_vector))
+    skew_vector = skew(rotation_vector)
+    if angle < 1e-5:
+        return (np.eye(3) + 0.5 * skew_vector
+                + (skew_vector @ skew_vector) / 6.0)
+    return (np.eye(3)
+            + ((1.0 - np.cos(angle)) / angle ** 2) * skew_vector
+            + ((angle - np.sin(angle)) / angle ** 3)
+            * (skew_vector @ skew_vector))
 
 
 class LcEstimator:
@@ -36,13 +58,47 @@ class LcEstimator:
         self.si = StateIndex.from_config(config)
         self.tm = TransferMatrix(config, self.si)
         self.P = P.copy().astype(np.float64)
+        mounting_uncertainty = getattr(
+            state, "vehicle_mounting_uncertainty", None)
+        self.mounting_uncertainty = (
+            None if mounting_uncertainty is None else
+            mounting_uncertainty.copy())
+        if self.mounting_uncertainty is not None:
+            self.mounting_uncertainty.resize(self.si.dim)
         self.x = np.zeros(self.si.dim, dtype=np.float64)
+        # 增益投影矩阵: 对称且特征值 ∈ [0,1], 0 冻结对应方向, 1 完全放开。
+        self._gain_projector = np.eye(self.si.dim, dtype=np.float64)
+        ext_cfg = (config or {}).get("vehicle_extrinsics", {}) or {}
+        default_rotation_step_deg = (
+            5.0 if self.si.vehicle_rotation_dim == 2 else 1.0)
+        self._max_rotation_step_rad = np.radians(float(
+            ext_cfg.get("max_rotation_step_deg", default_rotation_step_deg)))
+        self._max_mounting_residual_rad = np.radians(float(
+            ext_cfg.get("max_mounting_residual_deg", 20.0)))
+        self._max_leverarm_step_m = float(
+            ext_cfg.get("max_leverarm_step_m", 0.02))
+        if (not np.isfinite(self._max_rotation_step_rad)
+                or self._max_rotation_step_rad <= 0.0):
+            raise ValueError(
+                "vehicle_extrinsics.max_rotation_step_deg must be positive")
+        if (not np.isfinite(self._max_mounting_residual_rad)
+                or self._max_mounting_residual_rad <= 0.0):
+            raise ValueError(
+                "vehicle_extrinsics.max_mounting_residual_deg must be positive")
+        if (not np.isfinite(self._max_leverarm_step_m)
+                or self._max_leverarm_step_m <= 0.0):
+            raise ValueError(
+                "vehicle_extrinsics.max_leverarm_step_m must be positive")
+        self.last_update_rejection = None
         # 可选矩阵诊断：保留最近一次时间更新、量测更新以及闭环反馈增量。
         # 这些值只用于离线对比 KF-GINS，不参与滤波计算。
         self.last_time_update_diag = None
         self.last_meas_update_diag = None
         self.meas_update_diags = []
         self.last_feedback_x = np.zeros(self.si.dim, dtype=np.float64)
+        self.robust = build_robust_estimator(config, stage="lc")
+        self.innovation_monitor = build_innovation_monitor(config, stage="lc")
+        self._innovation_attempt = 0
 
         ins_cfg = config.get("ins", {})
         self._gnss_pos_std = {
@@ -89,6 +145,21 @@ class LcEstimator:
     def state(self) -> InsState:
         return self.ins_update.state
 
+    def set_gain_projector(self, projector: np.ndarray) -> None:
+        """设置对称增益投影 (特征值 0 冻结、1 放开), 在 Joseph 更新前作用。"""
+        projector = np.asarray(projector, dtype=np.float64)
+        if projector.shape != (self.si.dim, self.si.dim) \
+                or not np.all(np.isfinite(projector)):
+            raise ValueError("gain projector must be a finite state-dimension square matrix")
+        if not np.allclose(projector, projector.T, atol=1e-8):
+            raise ValueError("gain constraint must be symmetric")
+        eigenvalues = np.linalg.eigvalsh(projector)
+        if (np.any(eigenvalues < -1e-8)
+                or np.any(eigenvalues > 1.0 + 1e-8)):
+            raise ValueError(
+                "gain constraint eigenvalues must be within [0, 1]")
+        self._gain_projector = projector.copy()
+
     # ===== 时间更新 =====
 
     def time_update(self, imu: ImuMeasurement) -> None:
@@ -125,6 +196,8 @@ class LcEstimator:
         P0 = self.P + 0.5 * Q
         Q_effective = 0.5 * (Phi @ Q @ Phi.T + Q)
         self.P = Phi @ P0 @ Phi.T + 0.5 * Q
+        if self.mounting_uncertainty is not None:
+            self.mounting_uncertainty.propagate(Phi)
         # Normally x is zero after closed-loop feedback.  A configured
         # partial position feedback retains a mean error; propagate it with
         # the same transition matrix as the covariance.
@@ -199,9 +272,65 @@ class LcEstimator:
             dt1 = state.C_b_e @ skew(self.ins_update.w_b_ib) @ lever + state.vel_e
             H[:, si.time_sync] = dt1
 
-        R = self._build_pos_R(gnss)
-        self.joseph_update(Z, H, R, update_kind="position",
-                           update_timestamp=gnss.timestamp)
+        R0 = self._build_pos_R(gnss)
+        innovation = Z - H @ self.x
+        attempt_id = self._observe_gnss_innovation(
+            innovation, H, R0, "position", gnss.timestamp)
+        R = self._adjust_gnss_R(
+            innovation, H, R0, "position", gnss.timestamp)
+        if R is None:
+            self._finalize_innovation(attempt_id, False)
+            return
+        accepted = self.joseph_update(
+            Z, H, R, update_kind="position",
+            update_timestamp=gnss.timestamp)
+        self._finalize_innovation(attempt_id, accepted)
+
+    def _adjust_gnss_R(self, innovation, H, R, kind, timestamp):
+        """按鲁棒估计器调整 GNSS 位置/速度量测噪声 R。
+
+        GLM/MADR-GLM (method 6/7) 需要分组迭代 EKF, 松组合单步更新拒绝使用。
+        Returns:
+            调整后的 R; 估计器拒绝该量测时返回 None。
+        """
+        if self.robust is None or not self.robust.applies_to("gnss"):
+            return R
+        if self.robust.method in {"glm", "madr_glm"}:
+            raise ValueError(
+                "robust methods 6/7 require a grouped iterative EKF and are "
+                "not supported by LC position/velocity updates")
+        adjusted = self.robust.adjust_R(
+            innovation, H, R, self.P, source="gnss",
+            context={"stage": "lc", "kind": kind, "timestamp": timestamp},
+            return_info=True,
+        )
+        return adjusted.R if adjusted.usable else None
+
+    def _observe_gnss_innovation(self, innovation, H, R, kind, timestamp):
+        """向创新监控器记录一次 GNSS 更新尝试, 返回 attempt_id。"""
+        monitor = self.innovation_monitor
+        if monitor is None:
+            return None
+        self._innovation_attempt += 1
+        attempt_id = f"lc:{kind}:{self._innovation_attempt}"
+        monitor.observe(
+            epoch_id=timestamp, attempt_id=attempt_id, stage="lc", mode="lc",
+            source="gnss", timestamp=timestamp, innovation=innovation,
+            H=H, R=R, P=self.P,
+            observations=[{"row_id": f"{kind}:{index}", "kind": kind,
+                           "unit": "m" if kind == "position" else "m/s"}
+                          for index in range(len(innovation))],
+        )
+        return attempt_id
+
+    def _finalize_innovation(self, attempt_id, accepted):
+        """结束一次创新监控记录并标记接受/拒绝状态。"""
+        if attempt_id is None or self.innovation_monitor is None:
+            return
+        method = self.robust.method if self.robust is not None else "none"
+        self.innovation_monitor.finalize(
+            attempt_id, status="accepted" if accepted else "rejected",
+            method=method)
 
     def _build_pos_R(self, gnss: GnssSolution) -> np.ndarray:
         """构造位置量测噪声协方差 (自适应 sigma + 全协方差矩阵 + 各向异性高程)。
@@ -287,9 +416,19 @@ class LcEstimator:
             dt2 = state.C_b_e @ w_skew @ w_skew @ lever + self.ins_update.a_e
             H[:, si.time_sync] = dt2
 
-        R = self._build_vel_R(gnss)
-        self.joseph_update(Z, H, R, update_kind="velocity",
-                           update_timestamp=gnss.timestamp)
+        R0 = self._build_vel_R(gnss)
+        innovation = Z - H @ self.x
+        attempt_id = self._observe_gnss_innovation(
+            innovation, H, R0, "velocity", gnss.timestamp)
+        R = self._adjust_gnss_R(
+            innovation, H, R0, "velocity", gnss.timestamp)
+        if R is None:
+            self._finalize_innovation(attempt_id, False)
+            return
+        accepted = self.joseph_update(
+            Z, H, R, update_kind="velocity",
+            update_timestamp=gnss.timestamp)
+        self._finalize_innovation(attempt_id, accepted)
 
     def _build_vel_R(self, gnss: GnssSolution) -> np.ndarray:
         """构造速度量测噪声协方差。
@@ -307,16 +446,32 @@ class LcEstimator:
     def joseph_update(self, Z: np.ndarray, H: np.ndarray,
                       R: np.ndarray, innov_clip: float = 0.0,
                       update_kind: str = "generic",
-                      update_timestamp: Optional[float] = None) -> None:
+                      update_timestamp: Optional[float] = None,
+                      H_consider: Optional[np.ndarray] = None) -> bool:
         """Joseph form 量测更新 (单滤波, N = si.dim)。
 
         对应 ignav filter(): 供 GNSS 量测更新和 Constraints 模块调用。
 
         innov_clip > 0 时启用创新自适应降权: 当创新范数超过 innov_clip
         时, 按比例放大 R 以降低 Kalman 增益, 防止滤波器跟随持续偏差。
+        外参单步更新超过配置限值时放大 R (二分搜索最小可行噪声倍率),
+        仍不满足则拒绝本次量测更新并返回 False, 不修改状态与协方差。
         """
         n = self.si.dim
         innov = Z - H @ self.x
+        if self.mounting_uncertainty is not None:
+            Hc = (np.zeros((H.shape[0], 1), dtype=np.float64)
+                  if H_consider is None else
+                  np.asarray(H_consider, dtype=np.float64))
+            if Hc.ndim == 1:
+                Hc = Hc[:, None]
+            if Hc.shape != (H.shape[0], 1) or not np.all(np.isfinite(Hc)):
+                raise ValueError("H_consider must be a finite one-column matrix")
+        else:
+            Hc = None
+            if H_consider is not None and np.any(np.asarray(H_consider) != 0.0):
+                raise ValueError(
+                    "a nonzero H_consider requires mounting consider covariance")
 
         if innov_clip > 0:
             innov_norm = float(np.linalg.norm(innov))
@@ -325,30 +480,160 @@ class LcEstimator:
                 R = R * scale
 
         P_before = self.P.copy()
-        S = H @ self.P @ H.T + R
-        K = self.P @ H.T @ np.linalg.inv(S)
-        self.x = self.x + K @ innov
-        I_KH = np.eye(n) - K @ H
-        self.P = I_KH @ self.P @ I_KH.T + K @ R @ K.T
+
+        def solve_candidate(noise_scale, *, suppress_rotation=False):
+            """按给定噪声倍率构造一次候选更新并检查外参步长约束。"""
+            R_scaled = R * noise_scale
+            if self.mounting_uncertainty is None:
+                S_scaled = H @ P_before @ H.T + R_scaled
+                K_unconstrained = np.linalg.solve(
+                    S_scaled, H @ P_before).T
+                K_scaled = self._gain_projector @ K_unconstrained
+            else:
+                S_scaled = self.mounting_uncertainty.innovation_covariance(
+                    P_before, H, Hc, R_scaled)
+                K_scaled = self.mounting_uncertainty.active_gain(
+                    P_before, H, Hc, S_scaled,
+                    projector=self._gain_projector)
+            if suppress_rotation and self.si.has_vehicle_rotation():
+                index = self.si.vehicle_rotation
+                dimension = self.si.vehicle_rotation_dim
+                K_scaled[index:index + dimension, :] = 0.0
+            candidate = self.x + K_scaled @ innov
+            violations = {}
+            if self.si.has_vehicle_rotation():
+                index = self.si.vehicle_rotation
+                dimension = self.si.vehicle_rotation_dim
+                step = float(np.linalg.norm(candidate[index:index + dimension]))
+                chart_exceeded = False
+                chart_total = step
+                if dimension == 2:
+                    current = np.asarray(
+                        self.state.vehicle_mounting_residual_rad,
+                        dtype=np.float64)
+                    chart_total = float(np.linalg.norm(
+                        current + candidate[index:index + dimension]))
+                    chart_exceeded = (
+                        step > self._max_rotation_step_rad
+                        or chart_total > self._max_mounting_residual_rad)
+                if chart_exceeded or step > self._max_rotation_step_rad:
+                    violations["rotation"] = {
+                        "step": step, "limit": self._max_rotation_step_rad,
+                        "total_residual": chart_total,
+                        "residual_limit": self._max_mounting_residual_rad,
+                    }
+            if self.si.has_vehicle_translation():
+                index = self.si.vehicle_translation
+                step = float(np.linalg.norm(candidate[index:index + 3]))
+                if step > self._max_leverarm_step_m:
+                    violations["translation"] = {
+                        "step": step, "limit": self._max_leverarm_step_m}
+            return R_scaled, S_scaled, K_scaled, candidate, violations
+
+        noise_scale = 1.0
+        R_used, S, K, candidate_x, over_limit = solve_candidate(noise_scale)
+        mounting_update_rejected = None
+        suppress_rotation = False
+        if (over_limit and self.si.has_vehicle_rotation()
+                and self.si.vehicle_rotation_dim == 2
+                and "rotation" in over_limit):
+            suppressed = solve_candidate(
+                noise_scale, suppress_rotation=True)
+            if "rotation" not in suppressed[4]:
+                R_used, S, K, candidate_x, over_limit = suppressed
+                mounting_update_rejected = "mounting_local_chart_limit"
+                suppress_rotation = True
+        if over_limit:
+            lower, upper = 1.0, 2.0
+            found_scale = False
+            while upper <= 1e12:
+                trial = solve_candidate(
+                    upper, suppress_rotation=suppress_rotation)
+                if not trial[4]:
+                    found_scale = True
+                    break
+                lower = upper
+                upper *= 2.0
+            if found_scale:
+                for _ in range(48):
+                    middle = 0.5 * (lower + upper)
+                    if solve_candidate(
+                            middle, suppress_rotation=suppress_rotation)[4]:
+                        lower = middle
+                    else:
+                        upper = middle
+                noise_scale = upper
+                R_used, S, K, candidate_x, over_limit = solve_candidate(
+                    noise_scale, suppress_rotation=suppress_rotation)
+        if over_limit:
+            self.last_update_rejection = {
+                "reason": "extrinsic_step_limit",
+                "kind": str(update_kind),
+                "timestamp": (float(update_timestamp)
+                              if update_timestamp is not None else None),
+                "blocks": over_limit,
+            }
+            return False
+        self.last_update_rejection = None
+        self.x = candidate_x
+        if self.mounting_uncertainty is None:
+            I_KH = np.eye(n) - K @ H
+            self.P = I_KH @ P_before @ I_KH.T + K @ R_used @ K.T
+        else:
+            self.P = self.mounting_uncertainty.joseph_update(
+                P_before, H, Hc, R_used, K)
         self.P = 0.5 * (self.P + self.P.T)
         diag = {
             "kind": str(update_kind),
             "timestamp": (float(update_timestamp)
                           if update_timestamp is not None else None),
             "H": H.copy(),
-            "R": R.copy(),
+            "R": R_used.copy(),
+            "noise_scale": float(noise_scale),
             "S": S.copy(),
             "K": K.copy(),
             "innovation": innov.copy(),
             "Z": np.asarray(Z, dtype=np.float64).copy(),
             "P_before": P_before,
             "P_after": self.P.copy(),
+            "H_consider": None if Hc is None else Hc.copy(),
+            "mounting_update_rejected_reason": mounting_update_rejected,
         }
         self.last_meas_update_diag = diag
         self.meas_update_diags.append(diag)
         # 仅保留最近的少量更新，避免长时间运行时无限增长。
         if len(self.meas_update_diags) > 8:
             del self.meas_update_diags[:-8]
+        return True
+
+    def joseph_candidate(self, Z: np.ndarray, H: np.ndarray, R: np.ndarray,
+                         x_prior: np.ndarray, P_prior: np.ndarray):
+        """在给定先验上试算一次受限 Joseph 更新, 不改变估计器实际状态。
+
+        TC 抗差迭代用它评估候选更新; 返回 (x, P, R_used)。
+        """
+        x_saved, P_saved = self.x, self.P
+        rejection_saved = self.last_update_rejection
+        update_saved = self.last_meas_update_diag
+        history_saved = self.meas_update_diags
+        consider_saved = (None if self.mounting_uncertainty is None else
+                          self.mounting_uncertainty.snapshot())
+        self.x = np.asarray(x_prior, dtype=np.float64).copy()
+        self.P = np.asarray(P_prior, dtype=np.float64).copy()
+        self.meas_update_diags = list(history_saved)
+        try:
+            if not self.joseph_update(Z, H, R):
+                raise ValueError("Joseph candidate rejected by its state constraints")
+            diag = self.last_meas_update_diag or {}
+            return (self.x.copy(), self.P.copy(),
+                    np.asarray(diag.get("R", R), dtype=np.float64).copy())
+        finally:
+            self.x, self.P = x_saved, P_saved
+            self.last_update_rejection = rejection_saved
+            self.last_meas_update_diag = update_saved
+            self.meas_update_diags = history_saved
+            if consider_saved is not None:
+                self.mounting_uncertainty.restore(consider_saved)
 
     # ===== 反馈 =====
 
@@ -392,6 +677,39 @@ class LcEstimator:
         new_state.gyro_scale = state.gyro_scale + delta_gs
         new_state.accel_scale = state.accel_scale + delta_as
 
+        rotation_reset = None
+        if si.has_vehicle_rotation():
+            i = si.vehicle_rotation
+            rotation_reset = np.eye(si.dim)
+            if self.mounting_uncertainty is not None:
+                rotation_reset[si.att:si.att + 3,
+                               si.att:si.att + 3] = _so3_left_jacobian(
+                                   -delta_psi)
+            if si.vehicle_rotation_dim == 2:
+                delta_mounting = self.x[i:i + 2].copy()
+                new_state.vehicle_mounting_residual_rad = (
+                    state.vehicle_mounting_residual_rad + delta_mounting)
+                new_state.vehicle_rotation_reference_b_v = (
+                    state.vehicle_rotation_reference_b_v.copy())
+                new_state.vehicle_rotation_b_v = rotation_from_pitch_yaw(
+                    new_state.vehicle_rotation_reference_b_v,
+                    new_state.vehicle_mounting_residual_rad)
+                # 固定局部 chart 中误差为加性, 重置为单位阵。
+                rotation_reset[i:i + 2, i:i + 2] = np.eye(2)
+            else:
+                delta_rotation = self.x[i:i+3].copy()
+                new_state.vehicle_rotation_b_v = inject_rotation(
+                    state.vehicle_rotation_b_v, delta_rotation)
+                # R_new = Exp(delta) R_old, 重置左 SO(3) 误差的雅可比。
+                reset_block = _so3_left_jacobian(delta_rotation)
+                rotation_reset[i:i+3, i:i+3] = reset_block
+
+        # 车辆参考点杆臂误差 δl = l_est - l_true, 反馈减
+        if si.has_vehicle_translation():
+            i = si.vehicle_translation
+            new_state.vehicle_leverarm_b = (
+                state.vehicle_leverarm_b - self.x[i:i+3])
+
         # 可选: GNSS 杆臂 (δlever = lever_true - lever_est, 反馈加)
         if si.has_lever_arm():
             new_state.leverarm = state.leverarm + self.x[si.lever_arm:si.lever_arm+3]
@@ -409,4 +727,24 @@ class LcEstimator:
             new_state.time_sync = state.time_sync + float(self.x[si.time_sync])
 
         self.ins_update.state = new_state
+        if rotation_reset is not None:
+            self.P = rotation_reset @ self.P @ rotation_reset.T
+            self.P = 0.5 * (self.P + self.P.T)
+            if self.mounting_uncertainty is not None:
+                self.mounting_uncertainty.propagate(rotation_reset)
         self.x[:] = 0.0
+
+    def innovation_covariance(self, H, R, H_consider=None,
+                              state_covariance=None):
+        """返回含固定 roll consider 不确定性的新息协方差。"""
+        P = self.P if state_covariance is None else np.asarray(
+            state_covariance, dtype=np.float64)
+        H = np.asarray(H, dtype=np.float64)
+        R = np.asarray(R, dtype=np.float64)
+        if self.mounting_uncertainty is None:
+            return H @ P @ H.T + R
+        Hc = (np.zeros((H.shape[0], 1), dtype=np.float64)
+              if H_consider is None else np.asarray(H_consider, dtype=np.float64))
+        if Hc.ndim == 1:
+            Hc = Hc[:, None]
+        return self.mounting_uncertainty.innovation_covariance(P, H, Hc, R)

@@ -14,10 +14,16 @@
       effective = stored + ε (ADD, 修正量加到直接估计)
       feedback: stored += ε, ε 清零
 """
+from copy import deepcopy
+
 import numpy as np
 
 from src.core.ins.lc_estimator import LcEstimator
 from src.core.ins.state_index import StateIndex
+from src.core.robust.robust_estimator import (
+    build_innovation_monitor,
+    build_robust_estimator,
+)
 from src.core.tc.tc_state_index import TcStateIndex
 from src.core.tc.tc_measurement import validate_tc_postfit
 
@@ -70,6 +76,14 @@ class TcEstimator(LcEstimator):
         from src.core.ins.transfer_matrix import TransferMatrix
         self.tm = TransferMatrix(config, tc_si)
         self.si = tc_si
+        self.robust = build_robust_estimator(config, stage="tc")
+        self.innovation_monitor = build_innovation_monitor(config, stage="tc")
+        self._innovation_attempt = 0
+        self._pending_tc_monitor_attempt = None
+        self.last_tc_iterative_result = None
+        if self.mounting_uncertainty is not None:
+            self.mounting_uncertainty.resize(self.si.dim)
+        self._resize_gain_projector(tc_si.dim, preserve_dimension=old_dim)
         self._clk_q = 1e-2   # 钟差随机游走 PSD (m²/s)
         # GNSS 直接估计 (stored): clk/amb 的当前最佳估计
         # x[clk_bias]/x[amb] 存修正量 ε (correction), feedback 时累积到 stored
@@ -121,6 +135,16 @@ class TcEstimator(LcEstimator):
                 self._N_stored = np.zeros(si.n_amb, dtype=np.float64)
             x[amb_slice] = self._N_stored + self.x[amb_slice]
         return x
+
+    def _resize_gain_projector(self, new_dimension: int,
+                               preserve_dimension: int) -> None:
+        """保留 INS/外参约束, 新增 GNSS 状态方向默认放开。"""
+        old_projector = self._gain_projector
+        preserve = min(int(preserve_dimension), old_projector.shape[0],
+                       int(new_dimension))
+        projector = np.eye(int(new_dimension), dtype=np.float64)
+        projector[:preserve, :preserve] = old_projector[:preserve, :preserve]
+        self.set_gain_projector(projector)
 
     def time_update(self, imu):
         """父类 INS 传播 + 钟差随机游走。
@@ -217,6 +241,10 @@ class TcEstimator(LcEstimator):
             self.x[:n_ins] = Phi_ins @ self.x[:n_ins]
 
         self.P = 0.5 * (self.P + self.P.T)
+        if self.mounting_uncertainty is not None:
+            Phi_full = np.eye(n_total, dtype=np.float64)
+            Phi_full[:n_ins, :n_ins] = Phi_ins
+            self.mounting_uncertainty.propagate(Phi_full)
 
         self._last_propagation_snapshot = {
             "timestamp": float(self.ins_update.state.timestamp),
@@ -293,7 +321,8 @@ class TcEstimator(LcEstimator):
 
     def tc_meas_update(self, v, H, R, source: str = "", trace=None,
                        retry_groups=None, retry_satellites=None,
-                       retry_builder=None):
+                       retry_builder=None, observations=None,
+                       monitor_context=None):
         """GNSS 量测更新 (Joseph + GREAT 同历元重建 + immediate feedback).
 
         GREAT 在同一 GNSS 端点删除最大归一化残差所属卫星并重建外层
@@ -313,9 +342,13 @@ class TcEstimator(LcEstimator):
             }
         P_before = self.P.copy()
         x_before = self.x.copy()
+        mounting_consider_before = (
+            None if self.mounting_uncertainty is None else
+            self.mounting_uncertainty.snapshot())
         v_full = np.asarray(v, dtype=np.float64).reshape(-1)
         H_full = np.asarray(H, dtype=np.float64)
         R_full = np.asarray(R, dtype=np.float64)
+        R_nominal_full = R_full.copy()
         self.last_tc_postfit = None
         self.last_tc_active_row_indices = tuple()
         self.last_tc_outlier_indices = tuple()
@@ -324,10 +357,53 @@ class TcEstimator(LcEstimator):
         self.last_tc_update_H = H_full.copy()
         self.last_tc_update_R = R_full.copy()
         self.last_tc_update_info = None
+        self.last_tc_iterative_result = None
+
+        monitor_attempt = None
+        defer_monitor_finalization = False
+        if self.innovation_monitor is not None:
+            monitor_context = dict(monitor_context or {})
+            if self._pending_tc_monitor_attempt is not None:
+                raise RuntimeError(
+                    "previous TC innovation attempt has not been finalized")
+            self._innovation_attempt += 1
+            timestamp = float(monitor_context.get(
+                "timestamp", self._innovation_attempt))
+            attempt_prefix = monitor_context.get("attempt_id", "tc")
+            monitor_attempt = f"{attempt_prefix}:{self._innovation_attempt}"
+            self._pending_tc_monitor_attempt = monitor_attempt
+            defer_monitor_finalization = bool(
+                monitor_context.get("defer_monitor_finalization", False))
+            self.innovation_monitor.observe(
+                epoch_id=monitor_context.get("epoch_id", timestamp),
+                attempt_id=monitor_attempt, stage="tc",
+                mode=monitor_context.get("mode", source), source="gnss",
+                timestamp=timestamp,
+                direction=monitor_context.get("direction", "forward"),
+                innovation=v_full - H_full @ x_before,
+                H=H_full, R=R_full, P=P_before,
+                observations=observations,
+            )
 
         # The TC path bypasses rtklib's relpos()/valpos() wrapper.  Validate
         # before closing the INS loop, and keep rejection transactional.
-        self.joseph_update(v_full, H_full, R_full)
+        accepted, R_full = self._apply_tc_robust_update(
+            v_full, H_full, R_full, x_before, P_before, source,
+            observations)
+        if not accepted:
+            self.P = P_before
+            self.x = x_before
+            if mounting_consider_before is not None:
+                self.mounting_uncertainty.restore(mounting_consider_before)
+            self.last_tc_postfit = None
+            self.last_tc_active_row_indices = tuple()
+            self._pending_tc_postfit_trace = None
+            if monitor_attempt is not None:
+                self.finalize_tc_monitor(status="rejected")
+            return None
+        update_diag = getattr(self, "last_meas_update_diag", None) or {}
+        R_full = np.asarray(update_diag.get("R", R_full), dtype=np.float64)
+        self.last_tc_update_R = R_full.copy()
         postfit = None
         active_rows = list(range(v_full.size))
         accepted = True
@@ -380,6 +456,9 @@ class TcEstimator(LcEstimator):
                     excluded_rows.update(group)
                     self.P = P_before.copy()
                     self.x = x_before.copy()
+                    if mounting_consider_before is not None:
+                        self.mounting_uncertainty.restore(
+                            mounting_consider_before)
                     rebuilt = retry_builder(
                         tuple(sorted(excluded_sats)),
                         x_retry=self.effective_x(),
@@ -394,7 +473,18 @@ class TcEstimator(LcEstimator):
                         break
                     self.P = P_before.copy()
                     self.x = x_before.copy()
-                    self.joseph_update(v_try, H_try, R_try)
+                    if mounting_consider_before is not None:
+                        self.mounting_uncertainty.restore(
+                            mounting_consider_before)
+                    accepted, R_try = self._apply_tc_robust_update(
+                        v_try, H_try, R_try, x_before, P_before, source,
+                        (info_try or {}).get("observations"))
+                    if not accepted:
+                        retry_attempted = True
+                        break
+                    update_diag = getattr(self, "last_meas_update_diag", None) or {}
+                    R_try = np.asarray(
+                        update_diag.get("R", R_try), dtype=np.float64)
                     accepted, postfit, _postfit_covariance, bad_row = \
                         self._postfit_result(v_try, H_try, R_try)
                     self.last_tc_update_v = v_try.copy()
@@ -444,9 +534,21 @@ class TcEstimator(LcEstimator):
                 keep_index = np.asarray(keep, dtype=int)
                 self.P = P_before.copy()
                 self.x = x_before.copy()
-                R_keep = R_full[np.ix_(keep_index, keep_index)]
-                self.joseph_update(v_full[keep_index], H_full[keep_index, :],
-                                   R_keep)
+                if mounting_consider_before is not None:
+                    self.mounting_uncertainty.restore(
+                        mounting_consider_before)
+                R_base_keep = R_nominal_full[np.ix_(keep_index, keep_index)]
+                obs_keep = None
+                if observations is not None:
+                    obs_keep = [observations[int(index)] for index in keep_index]
+                accepted, R_keep = self._apply_tc_robust_update(
+                    v_full[keep_index], H_full[keep_index, :], R_base_keep,
+                    x_before, P_before, source, obs_keep)
+                if not accepted:
+                    break
+                update_diag = getattr(self, "last_meas_update_diag", None) or {}
+                R_keep = np.asarray(
+                    update_diag.get("R", R_keep), dtype=np.float64)
                 accepted, postfit, _postfit_covariance, bad_row = \
                     self._postfit_result(v_full[keep_index],
                                          H_full[keep_index, :], R_keep)
@@ -456,8 +558,13 @@ class TcEstimator(LcEstimator):
             if not accepted:
                 self.P = P_before
                 self.x = x_before
+                if mounting_consider_before is not None:
+                    self.mounting_uncertainty.restore(
+                        mounting_consider_before)
                 self.last_tc_postfit = None
                 self.last_tc_active_row_indices = tuple()
+                if monitor_attempt is not None:
+                    self.finalize_tc_monitor(status="rejected")
                 return None
 
             self.last_tc_outlier_indices = tuple(sorted(excluded_rows))
@@ -498,7 +605,90 @@ class TcEstimator(LcEstimator):
             self.last_tc_postfit = np.asarray(
                 v_full - H_full @ x_post, dtype=np.float64).copy()
         self.feedback()
+        if monitor_attempt is not None and not defer_monitor_finalization:
+            self.finalize_tc_monitor(status="accepted")
         return feedback_x
+
+    def finalize_tc_monitor(self, *, status, fallback_reason=""):
+        """在 TC 外层门控决定后结算最近一次创新监控记录。"""
+        attempt_id = self._pending_tc_monitor_attempt
+        if attempt_id is None or self.innovation_monitor is None:
+            return False
+        iterative = self.last_tc_iterative_result
+        reason = fallback_reason or (
+            iterative.fallback_reason if iterative is not None else "")
+        finalized = self.innovation_monitor.finalize(
+            attempt_id, status=status,
+            method=(self.robust.method if self.robust is not None else "none"),
+            fallback_reason=reason)
+        self._pending_tc_monitor_attempt = None
+        return finalized
+
+    def snapshot_update_state(self):
+        """复制一次 TC 更新/反馈可能修改的可变估计器状态, 供事务回滚。"""
+        names = (
+            "state", "x", "P", "_clk_stored", "_N_stored",
+            "mounting_uncertainty",
+            "last_meas_update_diag", "last_tc_postfit",
+            "last_tc_active_row_indices", "last_tc_outlier_indices",
+            "last_tc_outlier_row", "last_tc_update_v", "last_tc_update_H",
+            "last_tc_update_R", "last_tc_update_info",
+            "last_tc_iterative_result", "_pending_tc_postfit_trace",
+        )
+        return {name: deepcopy(getattr(self, name)) for name in names
+                if hasattr(self, name)}
+
+    def restore_update_state(self, snapshot):
+        """回滚被拒绝的 TC 更新, 不影响其监控记录。"""
+        for name, value in snapshot.items():
+            if name == "state":
+                self.ins_update.state = deepcopy(value)
+            else:
+                setattr(self, name, deepcopy(value))
+
+    def _apply_tc_robust_update(self, Z, H, R, x_prior, P_prior, source,
+                                observations):
+        """执行一次 GNSS 更新; method 6/7 走共享的外层迭代 EKF。
+
+        Returns:
+            (accepted: bool, R_used: np.ndarray)
+        """
+        robust = self.robust
+        if robust is None or not robust.applies_to("gnss"):
+            accepted = self.joseph_update(Z, H, R)
+            diag = getattr(self, "last_meas_update_diag", None) or {}
+            return accepted, np.asarray(diag.get("R", R), dtype=np.float64)
+
+        innovation = np.asarray(Z, dtype=np.float64) - H @ x_prior
+        if robust.method in {"glm", "madr_glm"}:
+            result = robust.iterative_ekf.solve(
+                robust, x_prior=x_prior, P_prior=P_prior,
+                innovation=innovation, H=H, R_nominal=R,
+                observations=observations, source="gnss", stage="tc",
+                mode=self._mode,
+                solve_once=lambda x0, P0, v0, H0, R0: self.joseph_candidate(
+                    v0 + H0 @ x0, H0, R0, x0, P0),
+            )
+            self.last_tc_iterative_result = result
+            if not result.usable:
+                return False, np.asarray(R, dtype=np.float64)
+            self.x = np.asarray(x_prior, dtype=np.float64).copy()
+            self.P = np.asarray(P_prior, dtype=np.float64).copy()
+            accepted = self.joseph_update(Z, H, result.R)
+        else:
+            adjustment = robust.adjust_R(
+                innovation, H, R, P_prior, source="gnss",
+                observations=observations,
+                context={"stage": "tc", "mode": str(source),
+                         "kind": "mixed"},
+                return_info=True,
+            )
+            if not adjustment.usable:
+                return False, np.asarray(R, dtype=np.float64)
+            accepted = self.joseph_update(Z, H, adjustment.R)
+        diag = getattr(self, "last_meas_update_diag", None) or {}
+        R_used = np.asarray(diag.get("R", R), dtype=np.float64)
+        return accepted, R_used
 
     def take_tc_postfit_trace(self, trace=None):
         """Consume the frozen TC post-fit payload for final trace emission."""
@@ -552,6 +742,10 @@ class TcEstimator(LcEstimator):
         self.si = new_si
         self.P = new_P
         self.x = new_x
+        if self.mounting_uncertainty is not None:
+            self.mounting_uncertainty.resize(new_si.dim)
+            self.mounting_uncertainty.cross_covariance[keep:] = 0.0
+        self._resize_gain_projector(new_si.dim, preserve_dimension=keep)
         self._mode = new_mode
         # 重建 TransferMatrix (用 new_si, dim 可能因 clk_bias 块变化而改变)
         # 否则 build_Q 会用旧 si.dim 生成 Q, 与新 P 维度不匹配
@@ -576,11 +770,20 @@ class TcEstimator(LcEstimator):
             keep_idx.extend(range(si.imu_angle, si.imu_angle + 2))
         if si.has_imu_leverarm():
             keep_idx.extend(range(si.imu_leverarm, si.imu_leverarm + 3))
+        if si.has_vehicle_rotation():
+            dimension = si.vehicle_rotation_dim
+            keep_idx.extend(range(si.vehicle_rotation,
+                                  si.vehicle_rotation + dimension))
+        if si.has_vehicle_translation():
+            keep_idx.extend(range(si.vehicle_translation,
+                                  si.vehicle_translation + 3))
         keep_set = set(keep_idx)
         for i in range(si.dim):
             if i not in keep_set:
                 self.x[i] = 0.0
                 self.P[i, i] = 100.0 ** 2
+                if self.mounting_uncertainty is not None:
+                    self.mounting_uncertainty.cross_covariance[i] = 0.0
         # INS 物理状态重置
         self.state.pos_e[:] = 0.0
         self.state.vel_e[:] = 0.0

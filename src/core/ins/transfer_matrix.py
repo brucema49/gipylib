@@ -119,6 +119,20 @@ class TransferMatrix:
         self.imu_angle_psd = _IMU_ANGLE_PSD
         self.imu_leverarm_psd = _IMU_LEVERARM_PSD
         self.time_sync_psd = _TIME_SYNC_PSD
+        # 车辆安装外参过程噪声 (默认 0: 外参视为常值/随机游走, 由 NHC 更新)
+        ext_cfg = (config or {}).get("vehicle_extrinsics", {}) or {}
+        self.vehicle_rotation_psd = float(
+            ext_cfg.get("rotation_psd_rad2_s", 0.0))
+        if (not np.isfinite(self.vehicle_rotation_psd)
+                or self.vehicle_rotation_psd < 0.0):
+            raise ValueError(
+                "vehicle_extrinsics.rotation_psd_rad2_s must be finite and nonnegative")
+        self.vehicle_translation_psd = float(
+            ext_cfg.get("leverarm_psd_m2_s", 0.0))
+        if (not np.isfinite(self.vehicle_translation_psd)
+                or self.vehicle_translation_psd < 0.0):
+            raise ValueError(
+                "vehicle_extrinsics.leverarm_psd_m2_s must be finite and nonnegative")
         # 地球自转角速度 (E 系常数向量)
         self.w_ie_e = np.array([0.0, 0.0, EARTH_ROTATION_RATE], dtype=np.float64)
 
@@ -301,6 +315,18 @@ class TransferMatrix:
             i = si.time_sync
             if i < n_ins:
                 Q[i, i] = self.time_sync_psd * dt
+        if si.has_vehicle_rotation():
+            i = si.vehicle_rotation
+            dimension = si.vehicle_rotation_dim
+            if i + dimension <= n_ins:
+                Q[i:i+dimension, i:i+dimension] = np.diag(
+                    np.full(dimension, self.vehicle_rotation_psd * dt,
+                            dtype=np.float64))
+        if si.has_vehicle_translation():
+            i = si.vehicle_translation
+            if i + 3 <= n_ins:
+                Q[i:i+3, i:i+3] = np.diag(
+                    [self.vehicle_translation_psd * dt] * 3)
         return Q
 
     def build_Phi(self, F: np.ndarray, dt: float) -> np.ndarray:
@@ -375,5 +401,16 @@ class TransferMatrix:
         if si.has_time_sync():
             i = si.time_sync
             Q[i, i] = self.time_sync_psd * dt
+
+        if si.has_vehicle_rotation():
+            i = si.vehicle_rotation
+            dimension = si.vehicle_rotation_dim
+            Q[i:i+dimension, i:i+dimension] = np.diag(
+                np.full(dimension, self.vehicle_rotation_psd * dt,
+                        dtype=np.float64))
+        if si.has_vehicle_translation():
+            i = si.vehicle_translation
+            Q[i:i+3, i:i+3] = np.diag(
+                [self.vehicle_translation_psd * dt] * 3)
 
         return Q

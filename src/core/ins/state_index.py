@@ -29,6 +29,10 @@ class StateIndex:
     imu_angle: int = -1      # 2 维, IMU 安装角 [pitch, yaw]
     imu_leverarm: int = -1   # 3 维, IMU 杆臂 (b→v, NHC 用)
     time_sync: int = -1      # 1 维, 时间对齐误差
+    vehicle_rotation: int = -1       # 3 维, 左乘 SO(3) 误差 (b→v)
+    vehicle_rotation_dim: int = 3    # 3=SO(3) / 2=pitch_yaw 局部残差
+    vehicle_rotation_model: str = "so3"
+    vehicle_translation: int = -1    # 3 维, 车辆参考点杆臂误差 (b 系)
 
     # 总维数
     dim: int = 15
@@ -63,6 +67,25 @@ class StateIndex:
             si.time_sync = idx
             idx += 1
 
+        # 车辆安装外参块: 仅在显式启用 vehicle_extrinsics 时分配。
+        # 位于 INS 可选块之后、GNSS 钟差/模糊度之前。
+        ext_cfg = config.get("vehicle_extrinsics", {}) if config else {}
+        si.vehicle_rotation_model = str(
+            ext_cfg.get("rotation_model", "so3")).strip().lower()
+        if si.vehicle_rotation_model not in {"so3", "pitch_yaw"}:
+            raise ValueError(
+                "vehicle_extrinsics.rotation_model must be 'so3' or 'pitch_yaw'")
+        si.vehicle_rotation_dim = (
+            2 if si.vehicle_rotation_model == "pitch_yaw" else 3)
+        if (ins_cfg.get("enabled") in {"lc", "tc"}
+                and ext_cfg.get("enabled", False)):
+            if ext_cfg.get("estimate_rotation", False):
+                si.vehicle_rotation = idx
+                idx += si.vehicle_rotation_dim
+            if ext_cfg.get("estimate_leverarm", False):
+                si.vehicle_translation = idx
+                idx += 3
+
         si.dim = idx
         return si
 
@@ -80,3 +103,9 @@ class StateIndex:
 
     def has_time_sync(self) -> bool:
         return self.time_sync >= 0
+
+    def has_vehicle_rotation(self) -> bool:
+        return self.vehicle_rotation >= 0
+
+    def has_vehicle_translation(self) -> bool:
+        return self.vehicle_translation >= 0

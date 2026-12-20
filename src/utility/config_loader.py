@@ -395,6 +395,162 @@ def _merge_mode_specific_ins(cfg: dict, ins_enabled: str) -> None:
             )
 
 
+_ROBUST_STAGES = ("tc", "lc", "initialization", "standalone", "motion")
+
+
+def _validate_vehicle_extrinsics(config: dict, ins_enabled: str) -> None:
+    """校验 SO(3) 车辆安装外参配置 (仅在显式启用时要求正定参数)。"""
+    ext = config.get("vehicle_extrinsics")
+    if ext is None:
+        return
+    if not isinstance(ext, dict):
+        raise ValueError("vehicle_extrinsics must be a mapping")
+    model = str(ext.get("rotation_model", "so3")).strip().lower()
+    if model not in {"so3", "pitch_yaw"}:
+        raise ValueError(
+            "vehicle_extrinsics.rotation_model must be 'so3' or 'pitch_yaw'")
+    ext["rotation_model"] = model
+    enabled = _parse_bool(ext.get("enabled", False), "vehicle_extrinsics.enabled")
+    ext["enabled"] = enabled
+    ext["estimate_rotation"] = _parse_bool(
+        ext.get("estimate_rotation", False),
+        "vehicle_extrinsics.estimate_rotation")
+    ext["estimate_leverarm"] = _parse_bool(
+        ext.get("estimate_leverarm", False),
+        "vehicle_extrinsics.estimate_leverarm")
+    if not enabled:
+        return
+    if ins_enabled not in {"lc", "tc"}:
+        raise ValueError(
+            "vehicle_extrinsics.enabled requires ins.enabled in ('lc', 'tc')")
+    ins_cfg = config.get("ins", {}) or {}
+    if ext["estimate_rotation"] and (ins_cfg.get("estimate_mounting_angle", 0)
+                                     or ins_cfg.get("estimate_imu_leverarm", 0)):
+        raise ValueError(
+            "vehicle_extrinsics estimation conflicts with legacy IMU "
+            "mounting/leverarm estimation")
+    dimension = 2 if model == "pitch_yaw" else 3
+    default_std = [5.0, 20.0] if dimension == 2 else [30.0, 30.0, 60.0]
+    rotation_std = np.asarray(
+        ext.get("rotation_std_deg", default_std), dtype=np.float64)
+    if (rotation_std.shape != (dimension,)
+            or not np.all(np.isfinite(rotation_std))
+            or np.any(rotation_std <= 0.0)):
+        raise ValueError(
+            f"vehicle_extrinsics.rotation_std_deg must contain {dimension} "
+            "positive finite values")
+    leverarm_std = np.asarray(
+        ext.get("leverarm_std_m", [0.5, 0.5, 0.5]), dtype=np.float64)
+    if (leverarm_std.shape != (3,)
+            or not np.all(np.isfinite(leverarm_std))
+            or np.any(leverarm_std <= 0.0)):
+        raise ValueError(
+            "vehicle_extrinsics.leverarm_std_m must contain three positive finite values")
+    for key in ("rotation_psd_rad2_s", "leverarm_psd_m2_s"):
+        if key in ext:
+            value = float(ext[key])
+            if not np.isfinite(value) or value < 0.0:
+                raise ValueError(
+                    f"vehicle_extrinsics.{key} must be finite and nonnegative")
+    clamp_keys = {
+        "max_rotation_step_deg": 5.0 if model == "pitch_yaw" else 1.0,
+        "max_mounting_residual_deg": 20.0,
+        "max_leverarm_step_m": 0.02,
+        "calibration_window_s": 30.0,
+        "gnss_health_window_s": 2.0,
+    }
+    parsed = {}
+    for key, default in clamp_keys.items():
+        try:
+            parsed[key] = float(ext.get(key, default))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"vehicle_extrinsics.{key} must be numeric") from exc
+        if not np.isfinite(parsed[key]) or parsed[key] <= 0.0:
+            raise ValueError(
+                f"vehicle_extrinsics.{key} must be positive and finite")
+    if (model == "pitch_yaw"
+            and parsed["max_rotation_step_deg"]
+            > parsed["max_mounting_residual_deg"]):
+        raise ValueError(
+            "vehicle_extrinsics.max_rotation_step_deg must not exceed "
+            "max_mounting_residual_deg")
+    for key in ("calibration_min_speed_mps", "calibration_min_angular_rate_rad_s",
+                "calibration_min_sample_interval_s"):
+        if key in ext:
+            value = float(ext[key])
+            if not np.isfinite(value) or value < 0.0:
+                raise ValueError(
+                    f"vehicle_extrinsics.{key} must be finite and nonnegative")
+
+
+def _validate_robust_config(config: dict) -> None:
+    """校验 robust 段: method/stage/迭代次数/膨胀因子/参数范围。"""
+    section = config.get("robust")
+    if section is None:
+        return
+    if not isinstance(section, dict):
+        raise ValueError("robust must be a mapping")
+    section["enabled"] = _parse_bool(section.get("enabled", False),
+                                     "robust.enabled")
+    if not section["enabled"]:
+        return
+    from src.core.robust.robust_estimator import RobustEstimator
+    stage_defaults = section.get("stage_defaults", {}) or {}
+    if not isinstance(stage_defaults, dict):
+        raise ValueError("robust.stage_defaults must be a mapping")
+    unknown = sorted(set(stage_defaults) - set(_ROBUST_STAGES))
+    if unknown:
+        raise ValueError(
+            f"robust.stage_defaults contains unknown stage(s): {unknown}")
+    # 通过真实路由构造器校验 method/别名和全局膨胀因子范围。
+    RobustEstimator(config)
+    for stage in _ROBUST_STAGES:
+        RobustEstimator(config, stage=stage)
+    failure_policy = str(section.get("failure_policy", "reject")).lower()
+    if failure_policy not in {"reject", "nominal", "mad_only"}:
+        raise ValueError(
+            "robust.failure_policy must be 'reject', 'nominal' or 'mad_only'")
+    iterative = section.get("iterative_ekf", {}) or {}
+    if not isinstance(iterative, dict):
+        raise ValueError("robust.iterative_ekf must be a mapping")
+    if "max_iterations" in iterative:
+        value = iterative["max_iterations"]
+        if (isinstance(value, bool) or not isinstance(value, (int, np.integer))
+                or value < 1):
+            raise ValueError(
+                "robust.iterative_ekf.max_iterations must be a positive integer")
+    for key in ("state_tolerance", "weight_tolerance"):
+        if key in iterative:
+            value = float(iterative[key])
+            if not np.isfinite(value) or value <= 0.0:
+                raise ValueError(
+                    f"robust.iterative_ekf.{key} must be positive and finite")
+    max_inflation = section.get("max_inflation", 1.0e6)
+    if (not np.isfinite(float(max_inflation)) or float(max_inflation) < 1.0):
+        raise ValueError("robust.max_inflation must be finite and >= 1")
+    parameters = section.get("parameters", {}) or {}
+    if not isinstance(parameters, dict):
+        raise ValueError("robust.parameters must be a mapping")
+    madr = parameters.get("madr_glm", {}) or {}
+    if not isinstance(madr, dict):
+        raise ValueError("robust.parameters.madr_glm must be a mapping")
+    for key in ("min_samples", "mad_min_samples", "em_max_iterations"):
+        if key in madr:
+            value = madr[key]
+            if (isinstance(value, bool) or not isinstance(value, (int, np.integer))
+                    or value < 1):
+                raise ValueError(
+                    f"robust.parameters.madr_glm.{key} must be a positive integer")
+    for key in ("em_tolerance", "max_row_inflation", "mad_k",
+                "downweight_trigger"):
+        if key in madr:
+            value = float(madr[key])
+            if not np.isfinite(value) or value <= 0.0:
+                raise ValueError(
+                    f"robust.parameters.madr_glm.{key} must be positive and finite")
+
+
 def _validate_road_config(config: dict, ins_enabled: str | None = None,
                           gnss_source: str | None = None):
     """Validate road configuration at the same boundary as INS/GNSS modes."""
@@ -469,6 +625,8 @@ def load_config(path) -> dict:
     # 按 ins.enabled 合并模式专属段, 并禁止跨模式误用参数。必须在任何
     # ins_cfg.get(...) 之前执行, 否则消费方会读到未合并的共用值。
     _merge_mode_specific_ins(cfg, ins_enabled)
+    _validate_vehicle_extrinsics(cfg, ins_enabled)
+    _validate_robust_config(cfg)
 
     # gnss_source 校验
     gnss_source = cfg["gnss"]["gnss_source"]

@@ -244,6 +244,7 @@ class SppTcMeas(TcMeasurement):
         n = len(obsr.sat)
         v_list, H_rows, R_diag = [], [], []
         used_sats = []
+        observations = []
         # 按 sat 编号升序遍历, 与 rtklib rescode 一致
         for i in np.argsort(obsr.sat):
             i = int(i)
@@ -312,6 +313,10 @@ class SppTcMeas(TcMeasurement):
             H_rows.append(H_row)
             R_diag.append(R_i)
             used_sats.append(sat)
+            observations.append({
+                "kind": "code", "system": _trace_system_name(sys_gnss),
+                "sat": int(sat), "frequency": 0, "unit": "m",
+            })
 
             # Doppler 量测 (可选): 使速度可观, 通过 F[vel,att] 耦合使 yaw 可观
             if self.use_doppler and obsr.D[i, 0] != 0.0:
@@ -340,12 +345,18 @@ class SppTcMeas(TcMeasurement):
                     H_rows.append(H_dop)
                     R_diag.append(sig_dop ** 2)
                     used_sats.append(sat)
+                    observations.append({
+                        "kind": "doppler",
+                        "system": _trace_system_name(sys_gnss),
+                        "sat": int(sat), "frequency": 0, "unit": "m/s",
+                    })
         if not v_list:
             return np.array([]), np.zeros((0, si.dim)), np.zeros((0, 0)), {}
         v = np.array(v_list)
         H = np.array(H_rows)              # H[m, dim]
         R = np.diag(R_diag)
-        return v, H, R, {"sats": used_sats, "n": len(v)}
+        return v, H, R, {"sats": used_sats, "n": len(v),
+                         "observations": observations}
 
     @staticmethod
     def _sys_clk_offset(sat):
@@ -1333,6 +1344,7 @@ class _DdBase(TcMeasurement):
         nb_per_block = []   # ddcov 用
         used_pairs = []     # (i, j, freq, code) 供 info
         used_row_indices = []  # explicit v-row identity (rejected rows omitted)
+        observations = []
         n_phase_att = n_phase_acc = n_phase_rej = 0
         n_code_att = n_code_acc = n_code_rej = 0
         P_diag = np.diag(P) if P is not None else None
@@ -1524,6 +1536,12 @@ class _DdBase(TcMeasurement):
                     Ri_list.append(Ri)
                     Rj_list.append(Rj)
                     used_pairs.append((int(sat[ref_i]), int(sat[j]), frq, code))
+                    observations.append({
+                        "kind": "code" if code else "phase",
+                        "system": _trace_system_name(sys),
+                        "sat": int(sat[j]), "ref_sat": int(sat[ref_i]),
+                        "frequency": int(frq), "unit": "m",
+                    })
                     used_row_indices.append(len(v_list) - 1)
                     if trace_context is not None:
                         trace_context["dd_keys"].append({
@@ -1591,7 +1609,8 @@ class _DdBase(TcMeasurement):
                 "n_phase_att": n_phase_att, "n_phase_acc": n_phase_acc,
                 "n_phase_rej": n_phase_rej,
                 "n_code_att": n_code_att, "n_code_acc": n_code_acc,
-                "n_code_rej": n_code_rej}
+                "n_code_rej": n_code_rej,
+                "observations": observations}
         if not v_list:
             return (np.array([]), np.zeros((0, si.dim)),
                     np.zeros((0, 0)), info)
@@ -1795,6 +1814,7 @@ class RtdTcMeas(_DdBase):
             return np.array([]), np.zeros((0, si.dim)), np.zeros((0, 0)), {"n_doppler_acc": 0}
         ref_i = idx[np.argmax(np.asarray(el)[idx])]
         vals, rows, ri, rj = [], [], [], []
+        observations = []
         for j in idx:
             if j == ref_i:
                 continue
@@ -1809,8 +1829,15 @@ class RtdTcMeas(_DdBase):
             rows.append(row)
             ri.append(self._doppler_sigma ** 2)
             rj.append(self._doppler_sigma ** 2)
+            observations.append({
+                "kind": "doppler", "sat": int(sat[j]),
+                "ref_sat": int(sat[ref_i]), "frequency": 0,
+                "unit": "m/s",
+            })
         R = ddcov(np.array([len(vals)]), 1, np.asarray(ri), np.asarray(rj), len(vals))
-        return np.asarray(vals), np.asarray(rows), R, {"n_doppler_acc": len(vals), "doppler_ref_sat": int(sat[ref_i])}
+        return np.asarray(vals), np.asarray(rows), R, {
+            "n_doppler_acc": len(vals), "doppler_ref_sat": int(sat[ref_i]),
+            "observations": observations}
 
     def build(self, state, obsr, nav, si, x=None, obsb=None):
         """构造 RTD 双差伪距量测。"""

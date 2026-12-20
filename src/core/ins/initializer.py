@@ -23,7 +23,9 @@ from src.core.ins.interpolator import (
     imu_interpolate_linear,
     split_increment_at_gnss,
 )
+from src.core.ins.attitude import dcm2euler
 from src.core.ins.state_index import StateIndex
+from src.core.motion.vehicle_extrinsics import rotation_from_rpy_degrees
 
 
 class InitMode(Enum):
@@ -397,6 +399,16 @@ class InsInitializer:
         lat, lon, _ = ecef2llh(pos_e)
         C_b_n = euler2dcm(att_rpy)
         C_b_e = att_caln2e(lat, lon, C_b_n)
+        ext_cfg = self.config.get("vehicle_extrinsics", {}) or {}
+        vehicle_rotation = rotation_from_rpy_degrees(
+            ext_cfg.get("initial_rotation_rpy_deg", [0.0, 0.0, 0.0]))
+        # 动态航向对齐给出的是车辆行进方向: 需左乘 R_b_v 求机体姿态。
+        # 静止/固定 PVA 初始化路径已指定机体系姿态, 不能重复应用车辆旋转。
+        if (bool(ext_cfg.get("enabled", False))
+                and mode in (InitMode.VELOCITY_VECTOR, InitMode.POSITION_DIFF)):
+            C_b_e = C_b_e @ vehicle_rotation
+            C_e_n = cal_Ce2n(lat, lon)
+            att_rpy = dcm2euler(C_e_n @ C_b_e)
         q_b_e = dcm2quat(C_b_e)
 
         # 单位转换常量
@@ -436,6 +448,12 @@ class InsInitializer:
                               dtype=np.float64) * 1.0e-6
         accel_scale = np.array(ins_cfg.get("initial_acce_scale_ppm", [0, 0, 0]),
                                dtype=np.float64) * 1.0e-6
+        vehicle_leverarm = np.asarray(
+            ext_cfg.get("initial_leverarm_b_m", [0.0, 0.0, 0.0]),
+            dtype=np.float64)
+        if vehicle_leverarm.shape != (3,) or not np.all(np.isfinite(vehicle_leverarm)):
+            raise ValueError(
+                "vehicle_extrinsics.initial_leverarm_b_m must be a finite 3-vector")
 
         # The INS position is the IMU reference point.  Awesome's truth and
         # the external RTK solution refer to different points, so move the
@@ -460,6 +478,10 @@ class InsInitializer:
             leverarm=leverarm,
             gyro_scale=gyro_scale,
             accel_scale=accel_scale,
+            vehicle_rotation_b_v=vehicle_rotation,
+            vehicle_rotation_reference_b_v=vehicle_rotation.copy(),
+            vehicle_mounting_residual_rad=np.zeros(2, dtype=np.float64),
+            vehicle_leverarm_b=vehicle_leverarm,
         )
 
     def _set_initial_variance(self, mode: InitMode,
@@ -570,6 +592,38 @@ class InsInitializer:
             time_sync_std = float(ins_cfg.get("time_sync_std", 0.01))
             i = si.time_sync
             P[i, i] = time_sync_std ** 2
+
+        # 可选块: 车辆安装旋转 SO(3) (默认先验 [30°, 30°, 60°])
+        if si.has_vehicle_rotation():
+            ext_cfg = self.config.get("vehicle_extrinsics", {}) or {}
+            i = si.vehicle_rotation
+            dimension = si.vehicle_rotation_dim
+            default_std = ([5.0, 20.0] if dimension == 2
+                           else [30.0, 30.0, 60.0])
+            rotation_std = np.asarray(
+                ext_cfg.get("rotation_std_deg", default_std), dtype=np.float64)
+            if (rotation_std.shape != (dimension,)
+                    or not np.all(np.isfinite(rotation_std))
+                    or np.any(rotation_std <= 0.0)):
+                raise ValueError(
+                    "vehicle_extrinsics.rotation_std_deg must contain "
+                    f"{dimension} positive finite values")
+            P[i:i + dimension, i:i + dimension] = np.diag(
+                np.radians(rotation_std) ** 2)
+
+        # 可选块: 车辆参考点固定杆臂误差 (默认 0.5 m)
+        if si.has_vehicle_translation():
+            ext_cfg = self.config.get("vehicle_extrinsics", {}) or {}
+            leverarm_std = np.asarray(
+                ext_cfg.get("leverarm_std_m", [0.5, 0.5, 0.5]),
+                dtype=np.float64)
+            if (leverarm_std.shape != (3,)
+                    or not np.all(np.isfinite(leverarm_std))
+                    or np.any(leverarm_std <= 0.0)):
+                raise ValueError(
+                    "vehicle_extrinsics.leverarm_std_m must contain three positive finite values")
+            i = si.vehicle_translation
+            P[i:i+3, i:i+3] = np.diag(leverarm_std ** 2)
 
         return P
 

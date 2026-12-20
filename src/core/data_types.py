@@ -148,6 +148,18 @@ class InsState:
     # 既有 15 状态路径及所有非 KF-GINS 配置的行为不变。
     gyro_scale: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=np.float64))
     accel_scale: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=np.float64))
+    # 可选 IMU(b) → 车辆 FRD(v) 安装旋转 R_b_v。单位阵只是先验，
+    # 不代表车辆安装已完成标定；仅 vehicle_extrinsics.enabled 时使用。
+    vehicle_rotation_b_v: np.ndarray = field(default_factory=lambda: np.eye(3, dtype=np.float64))
+    vehicle_rotation_reference_b_v: np.ndarray = field(
+        default_factory=lambda: np.eye(3, dtype=np.float64))
+    # pitch_yaw 兼容路径的局部残差角 [pitch, yaw] (rad)；SO(3) 路径不使用。
+    vehicle_mounting_residual_rad: np.ndarray = field(
+        default_factory=lambda: np.zeros(2, dtype=np.float64))
+    # IMU 原点到车辆约束参考点的固定杆臂 (b 系, m)。
+    vehicle_leverarm_b: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=np.float64))
+    # 固定安装 roll 的 Schmidt consider 不确定性 (仅 pitch_yaw + 对准流程使用)。
+    vehicle_mounting_uncertainty: object = None
 
 
 @dataclass(frozen=True)

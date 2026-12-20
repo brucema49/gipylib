@@ -52,6 +52,10 @@ class TcStateIndex(StateIndex):
         si.imu_angle = base.imu_angle
         si.imu_leverarm = base.imu_leverarm
         si.time_sync = base.time_sync
+        si.vehicle_rotation = base.vehicle_rotation
+        si.vehicle_rotation_dim = base.vehicle_rotation_dim
+        si.vehicle_rotation_model = base.vehicle_rotation_model
+        si.vehicle_translation = base.vehicle_translation
         si.dim = base.dim
         # 扩展 GNSS 参数块
         si.mode = mode

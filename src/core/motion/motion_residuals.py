@@ -85,6 +85,9 @@ class ConstraintResidualLog:
     def open(self) -> None:
         if self.enabled and self.dump_path:
             try:
+                from pathlib import Path
+                Path(self.dump_path).parent.mkdir(
+                    parents=True, exist_ok=True)
                 self._dump = open(self.dump_path, "w", encoding="utf-8")
             except OSError as exc:  # pragma: no cover - 环境相关
                 logger.warning("constraint residual dump unavailable: %s", exc)

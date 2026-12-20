@@ -164,6 +164,11 @@ class InsUpdate:
             time_sync=self.state.time_sync,
             gyro_scale=self.state.gyro_scale,
             accel_scale=self.state.accel_scale,
+            vehicle_rotation_b_v=self.state.vehicle_rotation_b_v,
+            vehicle_rotation_reference_b_v=self.state.vehicle_rotation_reference_b_v,
+            vehicle_mounting_residual_rad=self.state.vehicle_mounting_residual_rad,
+            vehicle_leverarm_b=self.state.vehicle_leverarm_b,
+            vehicle_mounting_uncertainty=self.state.vehicle_mounting_uncertainty,
         )
 
         # 6. 更新历史增量 (用于下一历元锥补/划桨, 存储已补偿值, 参考 ignav omgbp/fbp)

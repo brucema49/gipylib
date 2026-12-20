@@ -24,9 +24,11 @@ NHC warmup、残差记录、抗差接入、里程计时间戳队列。
 from __future__ import annotations
 
 import collections
+import json
 import logging
 import math
 import time
+from pathlib import Path
 
 import numpy as np
 
@@ -34,6 +36,7 @@ from src.core.data_types import ImuMeasurement, OdometerMeasurement
 from src.core.ins.constraints import Constraints
 from src.core.ins.static_detect import StaticDetect
 from src.core.motion.decimation_counter import DecimationCounter
+from src.core.motion.vehicle_extrinsics import VehicleExtrinsicsController
 from src.core.motion.motion_residuals import (
     ConstraintResidualLog,
     ConstraintResidualSnapshot,
@@ -195,13 +198,40 @@ class MotionConstraintManager:
             # 因此这里减 1; NHC/ZUPT/ZARU 保持各自既有语义不变。
             int(ins_cfg.get("odometer_decimation", 1)) - 1)
 
+        # ZARU 静止窗均值: >0 时对同一静止段最近 N 个陀螺样本取均值,
+        # R 按 1/N 收缩以压低 MEMS 静止样本噪声。
+        self.zaru_average_samples = int(
+            ins_cfg.get("zaru_average_samples", 0))
+        if self.zaru_average_samples < 0:
+            raise ValueError("ins.zaru_average_samples must be nonnegative")
+        self._zaru_gyro_buffer = collections.deque(
+            maxlen=self.zaru_average_samples) if self.zaru_average_samples else None
+
         # 算法层（本模块只编排，不含公式）
         self.detector = StaticDetect(config)
         self.constraints = Constraints(config)
 
         # 残差输出（默认关闭）+ 抗差估计（默认关闭）
         self.residuals = ConstraintResidualLog(config)
-        self.robust = build_robust_estimator(config)
+        self.robust = build_robust_estimator(config, stage="motion")
+
+        # 车辆安装外参可观测性控制 (仅显式配置 vehicle_extrinsics 时启用):
+        # 旋转/杆臂的增益方向只有在 GNSS 健康且存在独立激励时才逐步放开。
+        ext_cfg = (config or {}).get("vehicle_extrinsics", {}) or {}
+        rotation_source_enabled = bool(self.nhc_enable)
+        leverarm_source_enabled = bool(self.odometer_enable or self.nhc_enable)
+        self.rotation_extrinsics_controller = (
+            VehicleExtrinsicsController(config)
+            if (rotation_source_enabled
+                and ext_cfg.get("enabled", False)
+                and ext_cfg.get("estimate_rotation", False)) else None)
+        self.leverarm_extrinsics_controller = (
+            VehicleExtrinsicsController(config, parameter="translation")
+            if (leverarm_source_enabled
+                and ext_cfg.get("enabled", False)
+                and ext_cfg.get("estimate_leverarm", False)) else None)
+        self._ext_diag_path = str(ext_cfg.get("diagnostics_path", "") or "")
+        self._ext_diag_file = None
 
         # Road is an optional, synchronous derived observation.  Do not
         # import any map/matching implementation until the section is enabled.
@@ -246,6 +276,12 @@ class MotionConstraintManager:
         """打开可选的残差转储文件。"""
         self._closed = False
         self.residuals.open()
+        if ((self.rotation_extrinsics_controller is not None
+             or self.leverarm_extrinsics_controller is not None)
+                and self._ext_diag_path):
+            path = Path(self._ext_diag_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._ext_diag_file = path.open("w", encoding="utf-8")
         if self.road_generator is not None:
             self.road_generator.open()
 
@@ -253,6 +289,9 @@ class MotionConstraintManager:
         if self._closed:
             return
         self._closed = True
+        if self._ext_diag_file is not None:
+            self._ext_diag_file.close()
+            self._ext_diag_file = None
         try:
             if self.road_generator is not None:
                 self.road_generator.close()
@@ -297,11 +336,108 @@ class MotionConstraintManager:
         self.last_gnss_update_time = (
             None if timestamp is None else float(timestamp))
 
+    def initialize_estimator(self, estimator) -> None:
+        """初始化时冻结外参块, 直到出现独立可观测激励才逐步放开。
+
+        必须在首次量测更新前调用; 外参先验 P 保留 (由 NHC 逐渐收敛),
+        但 Kalman 增益在外参方向被投影为 0。
+        """
+        if (self.rotation_extrinsics_controller is not None
+                or self.leverarm_extrinsics_controller is not None):
+            estimator.set_gain_projector(
+                self._extrinsic_gain_projector(estimator))
+
+    def freeze_extrinsics(self, timestamp, estimator, *,
+                          reason: str = "gnss_unhealthy") -> None:
+        """冻结外参增益并记录健康驱动的状态转换。"""
+        state = estimator.state
+        P = estimator.P
+        si = estimator.si
+        blocks = (
+            (self.rotation_extrinsics_controller, "rotation",
+             si.vehicle_rotation, si.has_vehicle_rotation(),
+             state.vehicle_rotation_b_v, si.vehicle_rotation_dim),
+            (self.leverarm_extrinsics_controller, "translation",
+             si.vehicle_translation, si.has_vehicle_translation(),
+             state.vehicle_leverarm_b, 3),
+        )
+        changed = False
+        for controller, parameter, index, present, estimate, dimension in blocks:
+            if controller is None or not present:
+                continue
+            previous = controller.last_report
+            needs_record = (
+                previous.get("reason") != reason
+                or int(previous.get("sample_count", 0)) > 0
+                or float(np.trace(controller.projector)) > 1e-12)
+            report = controller.freeze(reason)
+            changed = True
+            if needs_record:
+                self._write_extrinsic_diagnostic(
+                    timestamp, parameter, report, False, estimate,
+                    np.diag(P[index:index + dimension,
+                              index:index + dimension]))
+        if changed:
+            estimator.set_gain_projector(
+                self._extrinsic_gain_projector(estimator))
+
+    def _extrinsic_gain_projector(self, estimator) -> np.ndarray:
+        """把旋转/杆臂可观测子空间投影嵌入完整状态空间。"""
+        si = estimator.si
+        projector = np.eye(si.dim, dtype=np.float64)
+        blocks = (
+            (self.rotation_extrinsics_controller,
+             si.vehicle_rotation, si.has_vehicle_rotation(),
+             si.vehicle_rotation_dim),
+            (self.leverarm_extrinsics_controller,
+             si.vehicle_translation, si.has_vehicle_translation(), 3),
+        )
+        for controller, index, present, dimension in blocks:
+            if controller is not None and present:
+                projector[index:index + dimension,
+                          index:index + dimension] = controller.projector
+        return projector
+
+    def expire_extrinsics(self, timestamp, estimator, *,
+                          gnss_health: bool = False) -> None:
+        """激励窗口过期时收缩对应外参增益方向。"""
+        state = estimator.state
+        P = estimator.P
+        si = estimator.si
+        blocks = (
+            (self.rotation_extrinsics_controller, "rotation",
+             si.vehicle_rotation, si.has_vehicle_rotation(),
+             state.vehicle_rotation_b_v, si.vehicle_rotation_dim),
+            (self.leverarm_extrinsics_controller, "translation",
+             si.vehicle_translation, si.has_vehicle_translation(),
+             state.vehicle_leverarm_b, 3),
+        )
+        changed = False
+        for controller, parameter, index, present, estimate, dimension in blocks:
+            if controller is None or not present:
+                continue
+            previous_projector = controller.projector.copy()
+            report = controller.expire(timestamp)
+            projector_changed = not np.allclose(
+                previous_projector, report["projector"], atol=1e-12, rtol=0.0)
+            if projector_changed:
+                self._write_extrinsic_diagnostic(
+                    timestamp, parameter, report, gnss_health, estimate,
+                    np.diag(P[index:index + dimension,
+                              index:index + dimension]))
+                changed = True
+        if changed:
+            estimator.set_gain_projector(
+                self._extrinsic_gain_projector(estimator))
+
     # ---- IMU 侧 ----
 
     def push_imu(self, imu: ImuMeasurement) -> None:
         """把 IMU 样本喂给零速检测滑动窗口。"""
         self.detector.push(imu)
+        if self._zaru_gyro_buffer is not None:
+            self._zaru_gyro_buffer.append(
+                np.asarray(imu.rate_view().gyro, dtype=np.float64).copy())
 
     def push_odometer(self, odometer: OdometerMeasurement | None) -> None:
         """把一条里程计观测放入待消费队列（不做时间对齐、不做重采样）。"""
@@ -331,24 +467,35 @@ class MotionConstraintManager:
         return latest
 
     def apply_constraints(self, imu: ImuMeasurement, estimator,
-                          *, meas_count: int = 0) -> bool:
+                          *, meas_count: int = 0,
+                          exclude_nhc_axes=None,
+                          gnss_health: bool = False) -> bool:
         """对当前 IMU 历元应用约束，返回是否执行了更新。
 
         返回 True 时调用方负责 ``estimator.feedback()``（约束层不做反馈，
         与 skills/NHC_ZUPT.md §7.3 一致）。
+
+        Args:
+            exclude_nhc_axes: 外部诊断排除的 NHC 轴名 ("lateral"/"vertical")
+            gnss_health: GNSS 健康标志, 不健康时冻结车辆外参增益
         """
         self._maybe_prefetch_road_display(imu, estimator)
+        timestamp = float(getattr(imu, "timestamp", 0.0) or 0.0)
+        self.expire_extrinsics(
+            timestamp, estimator, gnss_health=gnss_health)
         if not self.enabled:
             return False
 
         state = estimator.state
-        timestamp = float(getattr(imu, "timestamp", 0.0) or 0.0)
 
         # 静止判据 = IMU 窗口检验 AND 速度判据 (NHC_ZUPT.md §2.4)
         is_static = bool(self.detector.detect(state.pos_e, state.vel_e))
         self.detect_count += 1
         self.static_count += 1 if is_static else 0
         self._last_is_static = is_static
+        if not is_static and self._zaru_gyro_buffer is not None:
+            # 均值只允许含同一静止段的样本，离开静止立即清空
+            self._zaru_gyro_buffer.clear()
 
         # 里程计按时间戳消费: 静态历元的观测直接丢弃 (零速已由 ZUPT 覆盖),
         # 避免它们在队列里积压到下一个运动历元被"过期使用"。
@@ -359,15 +506,24 @@ class MotionConstraintManager:
                 odometer = None
 
         applied = False
+        excluded = set(exclude_nhc_axes or ())
+        nhc_indices = set(int(i) for i in self.constraints.nhc_builder.rows)
+        axis_indices = {"lateral": 1, "vertical": 2}
+        excluded_indices = {axis_indices[a] for a in excluded
+                            if a in axis_indices}
+        all_nhc_axes_excluded = bool(nhc_indices) and nhc_indices.issubset(
+            excluded_indices)
         if is_static:
             if self.zupt_enable and self._zupt_counter.should_trigger():
                 applied |= self._inject(
                     "zupt", estimator, timestamp,
                     lambda est: self.constraints.build_zupt(est))
             if self.zaru_enable and self._zaru_counter.should_trigger():
+                gyro_mean, n_samples = self._zaru_window_mean()
                 applied |= self._inject(
                     "zaru", estimator, timestamp,
-                    lambda est: self.constraints.build_zaru(est, imu))
+                    lambda est: self.constraints.build_zaru(
+                        est, imu, gyro_mean=gyro_mean, n_samples=n_samples))
         else:
             if (odometer is not None
                     and meas_count >= self.odometer_warmup
@@ -376,11 +532,59 @@ class MotionConstraintManager:
                     "odometer", estimator, timestamp,
                     lambda est: self.constraints.build_odometer(
                         est, imu, odometer))
-            if (self.nhc_enable and self._nhc_counter.should_trigger()
+            if (self.nhc_enable and not all_nhc_axes_excluded
+                    and self._nhc_counter.should_trigger()
                     and meas_count >= self.nhc_warmup):
+                def build_nhc(est):
+                    built = self.constraints.build_nhc(
+                        est, imu, exclude_axes=excluded)
+                    if (built is not None
+                            and self.rotation_extrinsics_controller is not None
+                            and est.si.has_vehicle_rotation()):
+                        if not gnss_health:
+                            self.freeze_extrinsics(
+                                timestamp, est, reason="gnss_unhealthy")
+                        else:
+                            _, H_nhc, R_nhc = built[:3]
+                            index = est.si.vehicle_rotation
+                            dimension = est.si.vehicle_rotation_dim
+                            report = self.rotation_extrinsics_controller.update(
+                                timestamp, H_nhc, R_nhc,
+                                gnss_health=True,
+                                state_covariance=est.P,
+                                parameter_index=index)
+                            self._write_extrinsic_diagnostic(
+                                timestamp, "rotation", report, True,
+                                est.state.vehicle_rotation_b_v,
+                                np.diag(est.P[index:index + dimension,
+                                              index:index + dimension]))
+                            est.set_gain_projector(
+                                self._extrinsic_gain_projector(est))
+                    if (built is not None
+                            and self.leverarm_extrinsics_controller is not None
+                            and est.si.has_vehicle_translation()):
+                        if not gnss_health:
+                            self.freeze_extrinsics(
+                                timestamp, est, reason="gnss_unhealthy")
+                        else:
+                            _, H_nhc, R_nhc = built[:3]
+                            index = est.si.vehicle_translation
+                            report = self.leverarm_extrinsics_controller.update(
+                                timestamp, H_nhc, R_nhc,
+                                gnss_health=True,
+                                state_covariance=est.P,
+                                parameter_index=index)
+                            self._write_extrinsic_diagnostic(
+                                timestamp, "translation", report, True,
+                                est.state.vehicle_leverarm_b,
+                                np.diag(est.P[index:index + 3,
+                                              index:index + 3]))
+                            est.set_gain_projector(
+                                self._extrinsic_gain_projector(est))
+                    return built
+
                 applied |= self._inject(
-                    "nhc", estimator, timestamp,
-                    lambda est: self.constraints.build_nhc(est, imu))
+                    "nhc", estimator, timestamp, build_nhc)
 
         return applied
 
@@ -546,7 +750,11 @@ class MotionConstraintManager:
         built = build(estimator)
         if built is None:
             return False
-        Z, H, R = built
+        if len(built) == 4:
+            Z, H, R, H_consider = built
+        else:
+            Z, H, R = built
+            H_consider = None
         Z = np.asarray(Z, dtype=np.float64)
         if Z.size == 0:
             return False
@@ -556,15 +764,28 @@ class MotionConstraintManager:
         innov = Z - H @ x_prior
 
         R_used = R
-        std_res = None
         if self.robust is not None and self.robust.applies_to(source):
-            R_used = self.robust.adjust_R(innov, H, R, P_prior, source)
-            std_res = standardized_residual(innov, H, R, P_prior)
-        elif self.residuals.enabled:
-            std_res = standardized_residual(innov, H, R, P_prior)
+            robust_H, robust_P = H, P_prior
+            if (getattr(estimator, "mounting_uncertainty", None) is not None
+                    and H_consider is not None):
+                robust_H = np.column_stack((H, H_consider))
+                robust_P = estimator.mounting_uncertainty.augmented_covariance(
+                    P_prior)
+            R_used = self.robust.adjust_R(
+                innov, robust_H, R, robust_P, source)
 
-        estimator.joseph_update(Z, H, R_used, update_kind=source,
-                                update_timestamp=timestamp)
+        accepted = estimator.joseph_update(
+            Z, H, R_used, update_kind=source,
+            update_timestamp=timestamp, H_consider=H_consider)
+        if accepted is False:
+            return False
+        update_diag = getattr(estimator, "last_meas_update_diag", None) or {}
+        R_filter = np.asarray(update_diag.get("R", R_used), dtype=np.float64)
+        gain_noise_scale = float(update_diag.get("noise_scale", 1.0))
+        if self.residuals.enabled or self.robust is not None:
+            std_res = standardized_residual(innov, H, R_filter, P_prior)
+        else:
+            std_res = None
 
         self.applied_counts[source] = self.applied_counts.get(source, 0) + 1
         if self.residuals.enabled:
@@ -582,6 +803,38 @@ class MotionConstraintManager:
                 x_posterior=estimator.x.copy(),
                 R_used=None if R_used is R else np.asarray(R_used).copy(),
                 std_res=std_res,
-                info={"n_obs": int(Z.size), **(info or {})},
+                info={"n_obs": int(Z.size),
+                      "gain_noise_scale": gain_noise_scale,
+                      **(info or {})},
             ))
         return True
+
+    def _zaru_window_mean(self):
+        """返回静止窗口内的陀螺均值与样本数 (未启用或不足时退回单样本)。"""
+        if self._zaru_gyro_buffer is None or len(self._zaru_gyro_buffer) < 2:
+            return None, 1
+        samples = np.asarray(self._zaru_gyro_buffer, dtype=np.float64)
+        return samples.mean(axis=0), int(samples.shape[0])
+
+    def _write_extrinsic_diagnostic(self, timestamp, parameter, report,
+                                    gnss_health, estimate, variance):
+        """把外参可观测性状态写入可选 JSONL 诊断文件。"""
+        if self._ext_diag_file is None:
+            return
+        record = {
+            "timestamp": float(timestamp),
+            "parameter": str(parameter),
+            "gnss_health": bool(gnss_health),
+            "estimate": np.asarray(estimate, dtype=np.float64).tolist(),
+            "variance_diagonal": np.asarray(
+                variance, dtype=np.float64).tolist(),
+            "rank": int(report["rank"]),
+            "release_fraction": float(report.get("release_fraction", 0.0)),
+            "released_rank": float(report.get("released_rank", 0.0)),
+            "projector": np.asarray(
+                report["projector"], dtype=np.float64).tolist(),
+            "singular_values": list(report["singular_values"]),
+            "sample_count": int(report["sample_count"]),
+            "freeze_reason": str(report["reason"]),
+        }
+        self._ext_diag_file.write(json.dumps(record, allow_nan=False) + "\n")
