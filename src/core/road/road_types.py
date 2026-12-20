@@ -210,6 +210,12 @@ class MatchResult:
     streak: int
     path_edge_ids: tuple[str, ...]
     reason: str
+    runner_up_edge_id: str | None = None
+    runner_up_offset_m: float | None = None
+    runner_up_distance_m: float | None = None
+    runner_up_reachable: bool | None = None
+    search_radius_m: float | None = None
+    restart_reason: str = ""
 
 
 @dataclass(frozen=True)

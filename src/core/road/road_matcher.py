@@ -12,8 +12,10 @@ from typing import Iterable
 import numpy as np
 
 from src.core.ins.constraints import _build_R_b_v
+from src.core.ins.earth_param import llh2ecef
 
 from .road_config import RoadConfig
+from .road_routing import RoadRouter
 from .road_types import (
     MatchResult,
     RoadCandidate,
@@ -182,9 +184,15 @@ class RoadMatcher:
                 for previous_index, previous_candidate in enumerate(previous_frame.candidates):
                     if not math.isfinite(previous_frame.scores[previous_index]):
                         continue
-                    route = frame.snapshot.router.transition(
-                        previous_candidate, current_candidate, bound
-                    )
+                    if (self._is_opposite_switch(previous_candidate, current_candidate)
+                            and not self._has_opposite_motion_evidence(
+                                previous_frame.obs, frame.obs)):
+                        continue
+                    reverse_tolerance = self._reverse_tolerance_for(
+                        previous_candidate, current_candidate, frame.obs)
+                    route = self._transition_route(
+                        frame.snapshot.router, previous_candidate,
+                        current_candidate, bound, reverse_tolerance)
                     if route is None:
                         continue
                     score = previous_frame.scores[previous_index] + self._transition_score(
@@ -204,15 +212,274 @@ class RoadMatcher:
             last_has_score = any(math.isfinite(score) for score in frame.scores)
         return last_has_score
 
-    def _score_gap(self, frame: _ViterbiFrame, index: int) -> float | None:
-        values = sorted(
-            (score for score in frame.scores if math.isfinite(score)), reverse=True
-        )
-        if not values:
+    def _segment_length_en(self, frame: _ViterbiFrame, edge, segment: int) -> float | None:
+        road_frame = getattr(frame.snapshot, "frame", None)
+        if road_frame is None:
             return None
-        if len(values) == 1:
+        geometry = getattr(edge, "geometry_lonlat", None)
+        if geometry is None or segment < 0 or segment + 1 >= len(geometry):
+            return None
+        try:
+            points = []
+            for lon, lat in (geometry[segment], geometry[segment + 1]):
+                point = llh2ecef(math.radians(float(lat)), math.radians(float(lon)), 0.0)
+                points.append(road_frame.ecef_to_enu[:2] @ (point - road_frame.origin_e))
+            return float(np.linalg.norm(points[1] - points[0]))
+        except (TypeError, ValueError, IndexError, OverflowError):
+            return None
+
+    def _unclamped_offset(self, frame: _ViterbiFrame, candidate: RoadCandidate) -> float | None:
+        edges = getattr(frame.snapshot.graph, "edges", None)
+        if not isinstance(edges, dict):
+            return None
+        edge = edges.get(candidate.edge_id)
+        if edge is None:
+            return None
+        projection = candidate.projection
+        segment = int(getattr(projection, "segment_index", 0))
+        segment_length = self._segment_length_en(frame, edge, segment)
+        if segment_length is None:
+            return None
+        try:
+            alpha_raw = float(projection.alpha_raw)
+            offset = float(projection.offset_m)
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(alpha_raw) and math.isfinite(offset)):
+            return None
+        alpha = min(1.0, max(0.0, alpha_raw))
+        return offset + (alpha_raw - alpha) * segment_length
+
+    def _is_continuation(
+        self, frame: _ViterbiFrame, first: RoadCandidate, second: RoadCandidate,
+    ) -> bool:
+        """判断两条相邻候选边是否属于同一连续道路方向。"""
+        edges = getattr(frame.snapshot.graph, "edges", None)
+        if not isinstance(edges, dict) or first.edge_id == second.edge_id:
+            return False
+        edge_first = edges.get(first.edge_id)
+        edge_second = edges.get(second.edge_id)
+        if edge_first is None or edge_second is None:
+            return False
+        if edge_first.target_id == edge_second.source_id:
+            previous, current = first, second
+            previous_edge, current_edge = edge_first, edge_second
+        elif edge_second.target_id == edge_first.source_id:
+            previous, current = second, first
+            previous_edge, current_edge = edge_second, edge_first
+        else:
+            return False
+        allows_turn = getattr(frame.snapshot.graph, "allows_turn", None)
+        if callable(allows_turn) and not allows_turn(previous.edge_id, current.edge_id):
+            return False
+        max_angle = math.radians(float(
+            getattr(self.config, "continuation_max_angle_deg", 15.0)))
+        if abs(_wrap_angle(previous.heading_rad - current.heading_rad)) > max_angle:
+            return False
+        gap = float(getattr(self.config, "continuation_max_position_gap_m", 5.0))
+        try:
+            previous_length = float(previous_edge.length_m)
+            previous_offset = float(previous.projection.offset_m)
+            current_offset = float(current.projection.offset_m)
+        except (TypeError, ValueError):
+            return False
+        if not (math.isfinite(previous_length) and previous_length >= 0.0
+                and math.isfinite(previous_offset) and math.isfinite(current_offset)):
+            return False
+        # 相邻接续段投影位置连续: 至少一个投影落在共享节点附近。
+        # 允许短路段或候选截断在端点时, 另一投影沿连续道路延伸至搜索半径内。
+        previous_to_node = max(0.0, previous_length - previous_offset)
+        current_to_node = max(0.0, current_offset)
+        if min(previous_to_node, current_to_node) > gap:
+            return False
+        return True
+
+    def _continuation_groups(self, frame: _ViterbiFrame) -> list[list[int]]:
+        count = len(frame.candidates)
+        parent = list(range(count))
+
+        def find(index: int) -> int:
+            while parent[index] != index:
+                parent[index] = parent[parent[index]]
+                index = parent[index]
+            return index
+
+        for first in range(count):
+            for second in range(first + 1, count):
+                if self._is_continuation(
+                    frame, frame.candidates[first], frame.candidates[second]
+                ):
+                    root_first, root_second = find(first), find(second)
+                    if root_first != root_second:
+                        parent[root_second] = root_first
+        groups: dict[int, list[int]] = {}
+        for index in range(count):
+            groups.setdefault(find(index), []).append(index)
+        return list(groups.values())
+
+    @staticmethod
+    def _group_of(groups: list[list[int]], index: int) -> list[int]:
+        for group in groups:
+            if index in group:
+                return group
+        return [index]
+
+    def _preferred_in_group(self, frame: _ViterbiFrame, index: int) -> int:
+        """组内按沿程位置选边: 优先投影落在边内 (未截断) 的候选。"""
+        groups = self._continuation_groups(frame)
+        group = self._group_of(groups, index)
+        if len(group) <= 1:
+            return index
+        edges = getattr(frame.snapshot.graph, "edges", None)
+        finite_members = [
+            member for member in group if math.isfinite(frame.scores[member])
+        ]
+        members = finite_members or group
+        ranked: list[tuple[float, float, float, str, int]] = []
+        for member in members:
+            candidate = frame.candidates[member]
+            unclamped = self._unclamped_offset(frame, candidate)
+            edge = edges.get(candidate.edge_id) if isinstance(edges, dict) else None
+            if unclamped is not None and edge is not None:
+                try:
+                    length = float(edge.length_m)
+                except (TypeError, ValueError):
+                    length = 0.0
+                outside = max(0.0, -unclamped, unclamped - max(0.0, length))
+            else:
+                outside = 0.0
+            score = frame.scores[member]
+            ranked.append((
+                outside,
+                float(candidate.projection.distance_m),
+                -score if math.isfinite(score) else math.inf,
+                candidate.edge_id,
+                member,
+            ))
+        return min(ranked)[-1] if ranked else index
+
+    def _score_gap(self, frame: _ViterbiFrame, index: int) -> float | None:
+        groups = self._continuation_groups(frame)
+        group_scores: list[float] = []
+        for group in groups:
+            finite = [frame.scores[member] for member in group
+                      if math.isfinite(frame.scores[member])]
+            if finite:
+                group_scores.append(max(finite))
+        if not group_scores:
+            return None
+        group_scores.sort(reverse=True)
+        if len(group_scores) == 1:
             return math.inf
-        return max(0.0, float(values[0] - values[1]))
+        return max(0.0, float(group_scores[0] - group_scores[1]))
+
+    def _geometry_conflict(self, frame: _ViterbiFrame, index: int) -> bool:
+        """唯一可达候选几何明显恶化时回退 (如停车抖动/误锁对向车道)。"""
+        finite = [i for i, score in enumerate(frame.scores) if math.isfinite(score)]
+        if len(finite) != 1 or finite[0] != index:
+            return False
+        groups = self._continuation_groups(frame)
+        own_group = set(self._group_of(groups, index))
+        best_distance = float(frame.candidates[index].projection.distance_m)
+        margin = float(getattr(self.config, "geometry_conflict_margin_m", 5.0))
+        heading_reliable = self._heading_reliable(frame.obs)
+        for other_index, other in enumerate(frame.candidates):
+            if other_index in own_group:
+                continue
+            if heading_reliable:
+                try:
+                    difference = abs(_wrap_angle(
+                        float(other.heading_rad) - float(frame.obs.heading_rad)))
+                except (TypeError, ValueError):
+                    difference = 0.0
+                # 航向可靠时, 对向候选不构成几何更优的合理备选。
+                if difference >= math.radians(120.0):
+                    continue
+            other_distance = float(other.projection.distance_m)
+            if other_distance + margin < best_distance:
+                return True
+        return False
+
+    def _runner_up(self, frame: _ViterbiFrame, index: int):
+        groups = self._continuation_groups(frame)
+        own_group = set(self._group_of(groups, index))
+        best = None
+        best_key = None
+        for other_index, other in enumerate(frame.candidates):
+            if other_index in own_group:
+                continue
+            score = frame.scores[other_index]
+            reachable = math.isfinite(score)
+            key = (
+                0 if reachable else 1,
+                -score if reachable else float(other.projection.distance_m),
+                other.edge_id,
+            )
+            if best_key is None or key < best_key:
+                best_key = key
+                best = (other, reachable)
+        return best
+
+    def _search_radius(self, frame: _ViterbiFrame) -> float | None:
+        radius_method = getattr(frame.snapshot.search, "_radius", None)
+        if not callable(radius_method):
+            return None
+        try:
+            value = float(radius_method(frame.obs))
+            return value if math.isfinite(value) else None
+        except Exception:
+            return None
+
+    def _position_along_std(self, obs: RoadMatchInput, candidate: RoadCandidate) -> float:
+        if obs.covariance_en is None:
+            return 0.0
+        try:
+            covariance = np.asarray(obs.covariance_en, dtype=np.float64)
+            if covariance.shape != (2, 2) or not np.all(np.isfinite(covariance)):
+                return 0.0
+            tangent = np.asarray(candidate.projection.tangent_en, dtype=np.float64)
+            variance = float(tangent @ covariance @ tangent)
+            return math.sqrt(max(0.0, variance))
+        except (TypeError, ValueError, np.linalg.LinAlgError):
+            return 0.0
+
+    def _reverse_tolerance_for(
+        self, previous: RoadCandidate, current: RoadCandidate,
+        current_obs: RoadMatchInput,
+    ) -> float:
+        base = float(getattr(self.config, "reverse_tolerance_m", 2.0))
+        stop = float(getattr(self.config, "stop_reverse_tolerance_m", base))
+        if stop <= base:
+            return base
+        threshold = float(getattr(self.config, "min_speed_mps", 3.0))
+        speed = float(current_obs.speed_mps)
+        if not math.isfinite(speed) or speed >= threshold:
+            return base
+        if abs(_wrap_angle(current.heading_rad - previous.heading_rad)) >= math.pi / 2.0:
+            return base
+        along_std = self._position_along_std(current_obs, current)
+        return float(min(stop, base + 3.0 * max(along_std, 0.25)))
+
+    def _is_opposite_switch(self, previous: RoadCandidate, current: RoadCandidate) -> bool:
+        return abs(_wrap_angle(current.heading_rad - previous.heading_rad)) >= math.radians(120.0)
+
+    def _has_opposite_motion_evidence(
+        self, previous_obs: RoadMatchInput, current_obs: RoadMatchInput,
+    ) -> bool:
+        if not self._heading_reliable(current_obs):
+            return False
+        minimum = float(getattr(self.config, "opposite_switch_min_displacement_m", 2.0))
+        return self._observed_distance(previous_obs, current_obs) >= minimum
+
+    def _transition_route(
+        self, router, previous: RoadCandidate, current: RoadCandidate,
+        bound: float, reverse_tolerance: float,
+    ):
+        base = float(getattr(self.config, "reverse_tolerance_m", 2.0))
+        if reverse_tolerance > base + 1e-12 and isinstance(router, RoadRouter):
+            return router.transition(
+                previous, current, bound, reverse_tolerance_m=reverse_tolerance)
+        return router.transition(previous, current, bound)
 
     def _direction_gap(self, frame: _ViterbiFrame, index: int) -> float | None:
         if not self._heading_reliable(frame.obs) or not frame.candidates:
@@ -250,7 +517,8 @@ class RoadMatcher:
                 frame.candidates[candidate_index].edge_id,
             ),
         )
-        return self._result_for([frame], 0, index, trace=[(0, index)])
+        return self._result_for(
+            [frame], 0, index, trace=[(0, index)], restart_reason="initial")
 
     def _trace(self, frames: list[_ViterbiFrame], frame_index: int, candidate_index: int):
         trace: list[tuple[int, int]] = []
@@ -280,31 +548,59 @@ class RoadMatcher:
     def _result_for(
         self, frames: list[_ViterbiFrame], frame_index: int, candidate_index: int,
         trace: list[tuple[int, int]] | None = None,
+        restart_reason: str = "",
     ) -> MatchResult:
         frame = frames[frame_index]
+        candidate_index = self._preferred_in_group(frame, candidate_index)
         candidate = frame.candidates[candidate_index]
         gap = self._score_gap(frame, candidate_index)
         direction_gap = self._direction_gap(frame, candidate_index)
         ambiguous = gap is not None and gap < float(getattr(self.config, "min_log_score_gap", 2.0))
+        conflict = not ambiguous and self._geometry_conflict(frame, candidate_index)
+        runner_up = self._runner_up(frame, candidate_index)
+        runner_up_candidate, runner_up_reachable = (
+            runner_up if runner_up is not None else (None, None))
         if trace is None:
             trace = self._trace(frames, frame_index, candidate_index)
         path = self._path_from_trace(frames, trace)
+        if trace and trace[-1][1] != candidate_index and path:
+            path = _join_path(path, (candidate.edge_id,))
+        status: MatchStatus = (
+            "unmatched" if conflict else ("ambiguous" if ambiguous else "matched"))
+        reason = ("geometry_degraded" if conflict
+                  else ("ambiguous" if ambiguous else ""))
         return MatchResult(
             timestamp=frame.obs.timestamp,
             snapshot_id=frame.snapshot.graph.snapshot_id,
-            status="ambiguous" if ambiguous else "matched",
+            status=status,
             candidate=candidate,
             candidate_count=len(frame.candidates),
             log_score=float(frame.scores[candidate_index]),
             score_gap=gap,
             direction_gap=direction_gap,
-            streak=len(trace),
-            path_edge_ids=path,
-            reason="ambiguous" if ambiguous else "",
+            streak=0 if conflict else len(trace),
+            path_edge_ids=() if conflict else path,
+            reason=reason,
+            runner_up_edge_id=(runner_up_candidate.edge_id
+                               if runner_up_candidate is not None else None),
+            runner_up_offset_m=(float(runner_up_candidate.projection.offset_m)
+                                if runner_up_candidate is not None else None),
+            runner_up_distance_m=(float(runner_up_candidate.projection.distance_m)
+                                  if runner_up_candidate is not None else None),
+            runner_up_reachable=runner_up_reachable,
+            search_radius_m=self._search_radius(frame),
+            restart_reason=restart_reason,
         )
 
     def _empty_result(self, obs: RoadMatchInput, snapshot: RoadMapSnapshot, reason: str) -> MatchResult:
         status = "outside" if reason == "no_candidate" else "unmatched"
+        radius = None
+        radius_method = getattr(getattr(snapshot, "search", None), "_radius", None)
+        if callable(radius_method):
+            try:
+                radius = float(radius_method(obs))
+            except Exception:
+                radius = None
         return MatchResult(
             timestamp=obs.timestamp,
             snapshot_id=snapshot.graph.snapshot_id,
@@ -317,15 +613,19 @@ class RoadMatcher:
             streak=0,
             path_edge_ids=(),
             reason=reason,
+            search_radius_m=radius,
+            restart_reason=reason,
         )
 
     def step(self, obs: RoadMatchInput, snapshot: RoadMapSnapshot) -> MatchResult:
         if not math.isfinite(float(obs.timestamp)):
             raise ValueError("road observation timestamp must be finite")
         snapshot_id = snapshot.graph.snapshot_id
+        restart_reason = ""
         if self._snapshot_id != snapshot_id:
             self._frames.clear()
             self._snapshot_id = snapshot_id
+            restart_reason = "snapshot_changed"
         if self._last_timestamp is not None and obs.timestamp <= self._last_timestamp:
             self._frames.clear()
             self._last_timestamp = obs.timestamp
@@ -334,6 +634,7 @@ class RoadMatcher:
         self._last_timestamp = obs.timestamp
         if gap is not None and gap > float(getattr(self.config, "max_gap_s", 5.0)):
             self._frames.clear()
+            restart_reason = "gap"
 
         frame = self._make_frame(obs, snapshot)
         if not frame.candidates:
@@ -344,6 +645,8 @@ class RoadMatcher:
             self._frames.clear()
             return self._nearest_result(frame)
 
+        if not self._frames:
+            restart_reason = restart_reason or "initial"
         self._frames.append(frame)
         window_size = max(1, int(getattr(self.config, "window_size", 16)))
         if len(self._frames) > window_size:
@@ -359,7 +662,12 @@ class RoadMatcher:
             return self._empty_result(obs, snapshot, "no_transition")
         current = self._frames[-1]
         index = max(range(len(current.scores)), key=current.scores.__getitem__)
-        return self._result_for(self._frames, len(self._frames) - 1, index)
+        result = self._result_for(
+            self._frames, len(self._frames) - 1, index,
+            restart_reason=restart_reason)
+        if result.reason == "geometry_degraded":
+            self._frames.clear()
+        return result
 
     def _decode_segment(self, frames: list[_ViterbiFrame]) -> list[MatchResult]:
         if not frames:
@@ -383,8 +691,10 @@ class RoadMatcher:
                     if candidate_index is None:
                         continue
                     frame = part[part_index]
+                    original_index = candidate_index
+                    candidate_index = self._preferred_in_group(frame, candidate_index)
                     candidate = frame.candidates[candidate_index]
-                    route = frame.routes[candidate_index]
+                    route = frame.routes[original_index]
                     if not path:
                         path = (candidate.edge_id,)
                         streak = 1
@@ -396,18 +706,39 @@ class RoadMatcher:
                         streak = 1
                     gap = self._score_gap(frame, candidate_index)
                     ambiguous = gap is not None and gap < float(getattr(self.config, "min_log_score_gap", 2.0))
+                    conflict = (not ambiguous
+                                and self._geometry_conflict(frame, candidate_index))
+                    runner_up = self._runner_up(frame, candidate_index)
+                    runner_up_candidate, runner_up_reachable = (
+                        runner_up if runner_up is not None else (None, None))
+                    restart_reason = ("initial" if part_index == 0 and start == 0
+                                      else "no_transition")
                     results.append(MatchResult(
                         timestamp=frame.obs.timestamp,
                         snapshot_id=frame.snapshot.graph.snapshot_id,
-                        status="ambiguous" if ambiguous else "matched",
+                        status=("unmatched" if conflict
+                                else ("ambiguous" if ambiguous else "matched")),
                         candidate=candidate,
                         candidate_count=len(frame.candidates),
                         log_score=float(frame.scores[candidate_index]),
                         score_gap=gap,
                         direction_gap=self._direction_gap(frame, candidate_index),
-                        streak=streak,
-                        path_edge_ids=path,
-                        reason="ambiguous" if ambiguous else "",
+                        streak=0 if conflict else streak,
+                        path_edge_ids=() if conflict else path,
+                        reason=("geometry_degraded" if conflict
+                                else ("ambiguous" if ambiguous else "")),
+                        runner_up_edge_id=(
+                            runner_up_candidate.edge_id
+                            if runner_up_candidate is not None else None),
+                        runner_up_offset_m=(
+                            float(runner_up_candidate.projection.offset_m)
+                            if runner_up_candidate is not None else None),
+                        runner_up_distance_m=(
+                            float(runner_up_candidate.projection.distance_m)
+                            if runner_up_candidate is not None else None),
+                        runner_up_reachable=runner_up_reachable,
+                        search_radius_m=self._search_radius(frame),
+                        restart_reason=restart_reason,
                     ))
                 start = index
         return results

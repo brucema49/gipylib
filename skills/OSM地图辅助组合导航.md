@@ -139,7 +139,7 @@ out body;
 | `road_map_service.py` | 缓存优先地图获取、后台预取、活跃图和索引切换 | `RoadMapService.open()`, `request_coverage(bbox)`, `snapshot() -> RoadMapSnapshot / None`, `close()`；`RoadMapSnapshot` 包含 graph、局部坐标基准、索引与路由器 |
 | `road_geometry.py` | WGS84/ECEF/局部 ENU 转换、点到折线投影、局部切线/法线、曲率与道路宽度 | `RoadFrame.from_llh(lat_rad, lon_rad, h_m)`，`project_polyline(p_en, vertices_en) -> Projection`；`Projection` 含 q、offset、alpha、segment_index、t、normal、distance |
 | `candidate_search.py` | 按路段建立 STRtree、半径与 Top-K 搜索、方向及属性预筛 | `CandidateSearch.query(obs: RoadMatchInput) -> list[RoadCandidate]` |
-| `road_routing.py` | 受截断距离的有向最短路径、转向限制、同边/跨边沿路距离 | `RoadRouter.transition(a, b, max_distance_m) -> RouteResult / None`；`RouteResult` 含 length_m、path_edge_ids |
+| `road_routing.py` | 受截断距离的有向最短路径、转向限制、同边/跨边沿路距离 | `RoadRouter.transition(a, b, max_distance_m, *, reverse_tolerance_m=None) -> RouteResult / None`；默认使用配置容差，匹配器低速时传入自适应容差；`RouteResult` 含 length_m、path_edge_ids |
 | `ubodt.py` | FMM 上界 OD 表生成、缓存、查表与回退；支持转向状态 | `Ubodt.build(graph, bound_m)`, `lookup(...) -> RouteResult / None` |
 | `road_matcher.py` | 约束关联和最终匹配各建独立实例。原生 HMM 发射/转移概率、Viterbi 增量与批量匹配、断点处理和质量 | `RoadMatcher.step(obs, snapshot) -> MatchResult`；`match_trajectory(observations, snapshot) -> list[MatchResult]`；`reset()` |
 | `road_display.py`（拟新增） | 在 LC/TC 最终解出口接收只读快照，独立调用匹配器并选择车道或道路显示几何 | `RoadDisplayMatcher.step(final_state, snapshot) -> DisplayMatch`，由输出端单独调度 |
@@ -158,7 +158,7 @@ out body;
 - `RoadGraph`: `snapshot_id`、node/edge 字典、邻接和转向限制、覆盖范围和来源质量。`RoadFrame`: ENU 原点（WGS84）、ECEF 原点和旋转矩阵。局部米制折线索引以区域分块构建，超出有效半径时换块并重建查询状态，WGS84 原始几何及稳定 ID 保留。
 - `RoadMatchInput`: Unix 时间戳、ECEF 车辆约束点、水平 ENU 位置及协方差（m²，使用约束点位置雅可比 J 将当前 P 投影为 J P Jᵀ，包含有效杆臂/姿态交叉项）、车辆前向航向（rad）、速度/位移及航向有效性、GNSS 最近成功更新时刻（可选上下文）。输入缺少航向/协方差时使用明确配置的保守噪声，只在信息有效时加相应概率项。约束端使用普通运动约束反馈后的状态及历史位移，显示端使用最终导航解。两端分别构造输入，时间戳相同也须区分来源。
 - `RoadCandidate`: `edge_id`, `segment_index`, `q_en`, `q_lonlat`, `offset_m`, `distance_m`, `signed_lateral_m`, `alpha_raw`, `tangent_en`, `heading_rad`, `width_m`, 局部曲率、交叉口距离、投影是否在线段内部、道路质量标签。`offset_m` 从有向边起点累计。同几何不同方向分别保留。
-- `MatchResult`: `timestamp`, `snapshot_id`, `status`（matched/unmatched/ambiguous/outside/no_map）、选中候选（可空）、累计 log-score、次优分差、稳定计数、候选数量、方向置信度和路段置信度、`path_edge_ids`、原因。地图约束只使用对应当前历元和快照的匹配结果。`MatchedTrackPoint` 记录输入时刻、匹配经纬度、道路 ID、offset、状态；插入的道路形状顶点单独记录几何，避免伪造定位时刻。
+- `MatchResult`: `timestamp`, `snapshot_id`, `status`（matched/unmatched/ambiguous/outside/no_map）、选中候选（可空）、累计 log-score、次优分差、稳定计数、候选数量、方向置信度和路段置信度、`path_edge_ids`、原因；诊断字段 `runner_up_edge_id/offset_m/distance_m/reachable`、`search_radius_m`、`restart_reason`（initial/snapshot_changed/gap/no_candidate/no_transition/non_monotonic_time/geometry_degraded）。地图约束只使用对应当前历元和快照的匹配结果。`MatchedTrackPoint` 记录输入时刻、匹配经纬度、道路 ID、offset、状态；插入的道路形状顶点单独记录几何，避免伪造定位时刻。
 
 ## 四、路网匹配算法（本项目原生 FMM/HMM）
 
@@ -202,6 +202,8 @@ $$V_k(j)=\log e_k(j)+\max_i[V_{k-1}(i)+\log t_{ij}],$$
 
 记录前驱并逐层归一化。第一层由发射分数初始化；所有转移不可达时输出未匹配并从下一有效候选重新初始化。在线维护有界窗口（默认最近 16 个 2 Hz 样本，约 8 s），对同一边同一局部投影的重复候选去重，并对近似共线候选计算方向组分差，只输出当前层最佳估计，稳定前驱、分差和连续性供约束门控；离线整段回溯生成最终道路序列。第一版采用分差、连续计数及几何质量组合评分，区分方向可信与具体道路线型可信（平行道路或双向方向不明）。任何历史重匹配仅用于轨迹输出，在线 EKF 不重写过去状态、也不重复消费已用数据。
 
+**道路连续性与停车处理**　共享节点、合法转向、切线夹角不超过 `continuation_max_angle_deg` 且至少一个投影位于共享节点 `continuation_max_position_gap_m` 内的同向相邻边归入同一方向组（短路段或端点截断时允许另一投影沿连续道路延伸）；方向组分差只比较不同组，组内按未截断沿程位置选边。保留跨路口真分叉（夹角超限）、对向车道（航向差超限）和立交歧义。低速（低于 `min_speed_mps`）且与历史方向一致时，按位置协方差沿边投影的标准差自适应放宽同边反向容差至 `stop_reverse_tolerance_m`（不低于 `reverse_tolerance_m`），避免停车沿路抖动断链；高速不放宽。对向切换同时要求合法路径、可靠航向且观测位移达到 `opposite_switch_min_displacement_m`。唯一有限分数候选相对其他合理方向组候选的几何距离劣势超过 `geometry_conflict_margin_m` 时返回 `unmatched/geometry_degraded` 并清空窗口重新捕获，且航向可靠时对向候选不作几何备选。
+
 ### 4.3 有界最短路径和 UBODT
 
 在 `road_routing.py` 先实现基于 `heapq` 的有向 Dijkstra，状态携带进入边（处理 `from/via/to`）。缓存键包括快照 ID、进入边、目标边及搜索上限。`ubodt.py` 后续实现上界 OD 表（建议区域内 1000 m），对可达的转向状态记录 `cost, next_edge, predecessor/route`，使候选间重复路径计算变成查询；无记录、请求超出预计算界限时执行有界 Dijkstra，将不可达与未缓存明确区分。按块/按热点生成及控制表规模，快照或拓扑/参数变化时失效。UBODT 开关两种模式在同一上界下必须得到等价距离和合法路径。
@@ -212,7 +214,7 @@ $$V_k(j)=\log e_k(j)+\max_i[V_{k-1}(i)+\log t_{ij}],$$
 
 **车道显示规则**　显示端先确定有向路段。有可信车道中心线和可靠车道归属时，才将最终导航点投影到该车道，输出 `lane_id`。仅有普通 OSM 中心线、车道数或估计宽度时，按行驶方向显示道路级投影，`lane_id` 留空。多层道路、平行路或路口无法消歧时保留原始导航坐标并标记未确定。不得把估宽假设当作车道识别结果。
 
-`DisplayMatch` 保留时间、快照 ID、原始导航经纬度、显示经纬度、路段 ID、可空车道 ID、`display_level=lane/road/raw`、匹配置信度、GNSS 更新状态和降级原因。在线只消费已定稿的导航状态。离线回溯可优化显示轨迹，独立保存输出。
+`DisplayMatch` 保留时间、快照 ID、原始导航经纬度、显示经纬度、路段 ID、可空车道 ID、`display_level=lane/road/raw`、匹配置信度、GNSS 更新状态和降级原因，并透传 `runner_up_edge_id/offset_m/distance_m/reachable`、`search_radius_m`、`restart_reason` 诊断字段到 `display.jsonl` 与 `road.jsonl`。在线只消费已定稿的导航状态。离线回溯可优化显示轨迹，独立保存输出。
 
 ### 4.5 FMM 参考源码与项目内对应关系
 
@@ -430,6 +432,11 @@ road:
   routing_bound_m: 1000.0
   max_speed_mps: 55.0
   reverse_tolerance_m: 2.0
+  stop_reverse_tolerance_m: 5.0   # 低速停车时自适应上界
+  continuation_max_angle_deg: 15.0  # 同向接续边最大切线夹角
+  continuation_max_position_gap_m: 5.0  # 接续段共享节点位置连续门限
+  opposite_switch_min_displacement_m: 2.0  # 对向切换最小观测位移
+  geometry_conflict_margin_m: 5.0  # 唯一可达候选几何恶化回退门限
   window_size: 16
   ubodt_enable: true
   min_match_streak: 3
@@ -467,7 +474,7 @@ road:
   diagnostics_path: ""
 ```
 
-时间与行程参数统一在 `RoadConfig.from_config` 校验。时间间隔须有限且为正，两个观测间隔均须大于等于匹配间隔，行程门限有限且非负，`max_gap_s > match_interval_s`，`window_size >= min_match_streak >= 1`。频率由秒数换算，非整数倍间隔在首个满足条件的新包上生效。旧规划的统一更新间隔及距离字段若出现，提示迁移至两组分行参数，避免静默忽略。
+时间与行程参数统一在 `RoadConfig.from_config` 校验。时间间隔须有限且为正，两个观测间隔均须大于等于匹配间隔，行程门限有限且非负，`max_gap_s > match_interval_s`，`window_size >= min_match_streak >= 1`；连续性参数须为正，`stop_reverse_tolerance_m >= reverse_tolerance_m`，`opposite_switch_min_displacement_m` 非负。频率由秒数换算，非整数倍间隔在首个满足条件的新包上生效。旧规划的统一更新间隔及距离字段若出现，提示迁移至两组分行参数，避免静默忽略。
 
 `matcher: nearest` 为点到线段的基线评估，正式闭环采用 HMM。`road.enabled` 为总开关。`constraint_enable` 控制 GNSS 前的约束，`heading_enable/lateral_enable` 分别控制两行。两行均关闭时跳过约束端。`display_match_enable` 单独控制最终显示，`matched_track_path` 只写最终匹配。`display_interval_s` 和 `turn_window_s` 须为正，恢复角度和角速度阈值应小于各自禁用阈值，恢复样本数为正整数。`estimate_missing_width` 默认 `false`；仅当宽度缺失、`highway` 明确为 `unclassified` 或 `residential` 且 `oneway=no`（明确双向）时，按 `2 * default_lane_width_m` 估计两车道总宽度，其他道路、单向道路或未明确双向的道路仍跳过横向行。在当前 `lateral_mode: boundary` 配置下，估计宽度在基础横向方差 `map_position_std_m² + width_std_m²` 上增加 `default_lane_width_m²` 额外方差，并记录 `lateral:estimated_width`；航向行不因该字段启用宽度估计。`source: local` 要求实际路径或快照；`min_straight_length_m` 按相邻近共线段累积有效长度判定，`max_yaw_rate_deg_s` 使用安装角/零偏修正后的车体系转向角速度；`snapshot_id` 固定时禁止切换图。校验 bbox、速率、单位、枚举、噪声及正数阈值，配置冲突应报告具体字段。OSMnx 或 OSM2GMNS 缺失仅影响选中的功能。参数初值参考共享对话和论文，按实车精度/性能调参，尤其 TC 的预热数和失锁重捕获门限。
 

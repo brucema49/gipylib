@@ -59,12 +59,22 @@ class RoadRouter:
         self.reverse_tolerance_m = reverse_tolerance
 
     def transition(
-        self, a: RoadCandidate, b: RoadCandidate, max_distance_m: float
+        self, a: RoadCandidate, b: RoadCandidate, max_distance_m: float,
+        *, reverse_tolerance_m: float | None = None,
     ) -> RouteResult | None:
         if not math.isfinite(float(max_distance_m)) and not math.isinf(float(max_distance_m)):
             return None
         if float(max_distance_m) < 0.0:
             return None
+        if reverse_tolerance_m is None:
+            reverse_tolerance = self.reverse_tolerance_m
+        else:
+            try:
+                reverse_tolerance = float(reverse_tolerance_m)
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(reverse_tolerance) or reverse_tolerance < 0.0:
+                return None
         edge_a = self.graph.edges.get(a.edge_id)
         edge_b = self.graph.edges.get(b.edge_id)
         if edge_a is None or edge_b is None:
@@ -77,7 +87,7 @@ class RoadRouter:
 
         if a.edge_id == b.edge_id:
             delta = offset_b - offset_a
-            if delta >= -self.reverse_tolerance_m:
+            if delta >= -reverse_tolerance:
                 distance = max(0.0, delta)
                 if distance <= max_distance_m + 1e-9:
                     return RouteResult(distance, (a.edge_id,))

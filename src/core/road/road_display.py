@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import logging
 import math
@@ -55,6 +55,12 @@ class DisplayMatch:
     gnss_updated: bool
     degradation_reason: str = ""
     status: str = "unmatched"
+    runner_up_edge_id: str | None = None
+    runner_up_offset_m: float | None = None
+    runner_up_distance_m: float | None = None
+    runner_up_reachable: bool | None = None
+    search_radius_m: float | None = None
+    restart_reason: str = ""
 
     @property
     def raw_coordinate(self) -> tuple[float, float]:
@@ -492,6 +498,12 @@ class RoadDisplayMatcher:
             "source": result.source,
             "gnss_updated": result.gnss_updated,
             "degradation_reason": result.degradation_reason,
+            "runner_up_edge_id": result.runner_up_edge_id,
+            "runner_up_offset_m": result.runner_up_offset_m,
+            "runner_up_distance_m": result.runner_up_distance_m,
+            "runner_up_reachable": result.runner_up_reachable,
+            "search_radius_m": result.search_radius_m,
+            "restart_reason": result.restart_reason,
         }
         if self._diagnostics_file is not None:
             try:
@@ -595,6 +607,19 @@ class RoadDisplayMatcher:
                 state, raw_lonlat, match, graph,
                 gnss_updated=bool(gnss_updated),
             )
+            diagnostics = {
+                "runner_up_edge_id": _get_attr(match, name="runner_up_edge_id"),
+                "runner_up_offset_m": _finite(
+                    _get_attr(match, name="runner_up_offset_m")),
+                "runner_up_distance_m": _finite(
+                    _get_attr(match, name="runner_up_distance_m")),
+                "runner_up_reachable": _get_attr(
+                    match, name="runner_up_reachable"),
+                "search_radius_m": _finite(_get_attr(match, name="search_radius_m")),
+                "restart_reason": str(
+                    _get_attr(match, name="restart_reason", default="") or ""),
+            }
+            result = replace(result, **diagnostics)
             self._write(result)
             return result
         except Exception:

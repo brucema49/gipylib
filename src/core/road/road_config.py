@@ -45,6 +45,11 @@ class RoadConfig:
     routing_bound_m: float = 1000.0
     max_speed_mps: float = 55.0
     reverse_tolerance_m: float = 2.0
+    stop_reverse_tolerance_m: float = 5.0
+    continuation_max_angle_deg: float = 15.0
+    continuation_max_position_gap_m: float = 5.0
+    opposite_switch_min_displacement_m: float = 2.0
+    geometry_conflict_margin_m: float = 5.0
     window_size: int = 16
     ubodt_enable: bool = True
     min_match_streak: int = 3
@@ -153,9 +158,19 @@ class RoadConfig:
                     "candidate_k", "transition_beta_m", "match_position_sigma_m",
                     "match_heading_sigma_deg", "nis_gate_1d", "nis_gate_2d",
                     "default_lane_width_m", "turn_window_s", "max_turn_angle_deg",
-                    "max_yaw_rate_deg_s"):
+                    "max_yaw_rate_deg_s", "continuation_max_angle_deg",
+                    "continuation_max_position_gap_m",
+                    "geometry_conflict_margin_m"):
             if getattr(road, key) <= 0:
                 raise ValueError(f"road.{key} must be positive")
+        if road.stop_reverse_tolerance_m < road.reverse_tolerance_m:
+            raise ValueError(
+                "road.stop_reverse_tolerance_m must be >= road.reverse_tolerance_m"
+            )
+        if road.opposite_switch_min_displacement_m < 0:
+            raise ValueError(
+                "road.opposite_switch_min_displacement_m must be nonnegative"
+            )
         if not 0 <= road.resume_turn_angle_deg < road.max_turn_angle_deg:
             raise ValueError(
                 "road.resume_turn_angle_deg must be >= 0 and < road.max_turn_angle_deg"

@@ -470,7 +470,7 @@ class LcIntegration:
         调度逻辑已抽出到 ``MotionConstraintManager``（与紧组合 ``TcIntegration``
         共用同一份实现），这里只负责调用后的反馈与状态标记。
         """
-        last_gnss = self.last_gnss_update_time
+        last_gnss = getattr(self, "last_gnss_update_time", None)
         gnss_health = (last_gnss is not None
                        and 0.0 <= float(imu.timestamp) - last_gnss
                        <= self._gnss_health_window_s)

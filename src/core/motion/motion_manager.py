@@ -401,6 +401,9 @@ class MotionConstraintManager:
     def expire_extrinsics(self, timestamp, estimator, *,
                           gnss_health: bool = False) -> None:
         """激励窗口过期时收缩对应外参增益方向。"""
+        if (getattr(self, "rotation_extrinsics_controller", None) is None
+                and getattr(self, "leverarm_extrinsics_controller", None) is None):
+            return
         state = estimator.state
         P = estimator.P
         si = estimator.si
@@ -493,9 +496,10 @@ class MotionConstraintManager:
         self.detect_count += 1
         self.static_count += 1 if is_static else 0
         self._last_is_static = is_static
-        if not is_static and self._zaru_gyro_buffer is not None:
+        zaru_buffer = getattr(self, "_zaru_gyro_buffer", None)
+        if not is_static and zaru_buffer is not None:
             # 均值只允许含同一静止段的样本，离开静止立即清空
-            self._zaru_gyro_buffer.clear()
+            zaru_buffer.clear()
 
         # 里程计按时间戳消费: 静态历元的观测直接丢弃 (零速已由 ZUPT 覆盖),
         # 避免它们在队列里积压到下一个运动历元被"过期使用"。
@@ -507,12 +511,15 @@ class MotionConstraintManager:
 
         applied = False
         excluded = set(exclude_nhc_axes or ())
-        nhc_indices = set(int(i) for i in self.constraints.nhc_builder.rows)
-        axis_indices = {"lateral": 1, "vertical": 2}
-        excluded_indices = {axis_indices[a] for a in excluded
-                            if a in axis_indices}
-        all_nhc_axes_excluded = bool(nhc_indices) and nhc_indices.issubset(
-            excluded_indices)
+        all_nhc_axes_excluded = False
+        constraints = getattr(self, "constraints", None)
+        if self.nhc_enable and constraints is not None:
+            nhc_indices = set(int(i) for i in constraints.nhc_builder.rows)
+            axis_indices = {"lateral": 1, "vertical": 2}
+            excluded_indices = {axis_indices[a] for a in excluded
+                                if a in axis_indices}
+            all_nhc_axes_excluded = bool(nhc_indices) and nhc_indices.issubset(
+                excluded_indices)
         if is_static:
             if self.zupt_enable and self._zupt_counter.should_trigger():
                 applied |= self._inject(
@@ -538,8 +545,12 @@ class MotionConstraintManager:
                 def build_nhc(est):
                     built = self.constraints.build_nhc(
                         est, imu, exclude_axes=excluded)
+                    rotation_controller = getattr(
+                        self, "rotation_extrinsics_controller", None)
+                    leverarm_controller = getattr(
+                        self, "leverarm_extrinsics_controller", None)
                     if (built is not None
-                            and self.rotation_extrinsics_controller is not None
+                            and rotation_controller is not None
                             and est.si.has_vehicle_rotation()):
                         if not gnss_health:
                             self.freeze_extrinsics(
@@ -548,7 +559,7 @@ class MotionConstraintManager:
                             _, H_nhc, R_nhc = built[:3]
                             index = est.si.vehicle_rotation
                             dimension = est.si.vehicle_rotation_dim
-                            report = self.rotation_extrinsics_controller.update(
+                            report = rotation_controller.update(
                                 timestamp, H_nhc, R_nhc,
                                 gnss_health=True,
                                 state_covariance=est.P,
@@ -561,7 +572,7 @@ class MotionConstraintManager:
                             est.set_gain_projector(
                                 self._extrinsic_gain_projector(est))
                     if (built is not None
-                            and self.leverarm_extrinsics_controller is not None
+                            and leverarm_controller is not None
                             and est.si.has_vehicle_translation()):
                         if not gnss_health:
                             self.freeze_extrinsics(
@@ -569,7 +580,7 @@ class MotionConstraintManager:
                         else:
                             _, H_nhc, R_nhc = built[:3]
                             index = est.si.vehicle_translation
-                            report = self.leverarm_extrinsics_controller.update(
+                            report = leverarm_controller.update(
                                 timestamp, H_nhc, R_nhc,
                                 gnss_health=True,
                                 state_covariance=est.P,
@@ -774,9 +785,14 @@ class MotionConstraintManager:
             R_used = self.robust.adjust_R(
                 innov, robust_H, R, robust_P, source)
 
-        accepted = estimator.joseph_update(
-            Z, H, R_used, update_kind=source,
-            update_timestamp=timestamp, H_consider=H_consider)
+        if H_consider is None:
+            accepted = estimator.joseph_update(
+                Z, H, R_used, update_kind=source,
+                update_timestamp=timestamp)
+        else:
+            accepted = estimator.joseph_update(
+                Z, H, R_used, update_kind=source,
+                update_timestamp=timestamp, H_consider=H_consider)
         if accepted is False:
             return False
         update_diag = getattr(estimator, "last_meas_update_diag", None) or {}
@@ -811,9 +827,10 @@ class MotionConstraintManager:
 
     def _zaru_window_mean(self):
         """返回静止窗口内的陀螺均值与样本数 (未启用或不足时退回单样本)。"""
-        if self._zaru_gyro_buffer is None or len(self._zaru_gyro_buffer) < 2:
+        buffer = getattr(self, "_zaru_gyro_buffer", None)
+        if buffer is None or len(buffer) < 2:
             return None, 1
-        samples = np.asarray(self._zaru_gyro_buffer, dtype=np.float64)
+        samples = np.asarray(buffer, dtype=np.float64)
         return samples.mean(axis=0), int(samples.shape[0])
 
     def _write_extrinsic_diagnostic(self, timestamp, parameter, report,

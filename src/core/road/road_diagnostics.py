@@ -159,6 +159,15 @@ class RoadDiagnostics:
             "direction_gap": _finite(getattr(match, "direction_gap", None)),
             "streak": getattr(match, "streak", None),
             "path_edge_ids": list(getattr(match, "path_edge_ids", ())),
+            "runner_up_edge_id": getattr(match, "runner_up_edge_id", None),
+            "runner_up_offset_m": _finite(
+                getattr(match, "runner_up_offset_m", None)),
+            "runner_up_distance_m": _finite(
+                getattr(match, "runner_up_distance_m", None)),
+            "runner_up_reachable": getattr(match, "runner_up_reachable", None),
+            "search_radius_m": _finite(getattr(match, "search_radius_m", None)),
+            "restart_reason": str(
+                getattr(match, "restart_reason", "") or ""),
         }
         for name in (
             "turn_angle_deg", "yaw_rate_deg_s", "heading_diff_deg",
