@@ -17,6 +17,7 @@ from src.core.road.road_types import (
     RoadMatchInput,
     RoadNode,
     RouteResult,
+    TurnRestriction,
 )
 
 
@@ -45,6 +46,54 @@ def _graph():
     outgoing = {1: ("A:0",), 2: ("A:1", "F:0", "B:1"), 3: ("B:0",)}
     return RoadGraph("continuity", BoundingBox(-1, -1, 1, 1), nodes, edges, (),
                      outgoing)
+
+
+def test_shallow_fork_keeps_independent_hypotheses():
+    from dataclasses import replace
+    graph = _graph()
+    edges = dict(graph.edges)
+    edges["F:0"] = replace(edges["F:0"], geometry_lonlat=((0., .001), (.00014, .002)))
+    graph = replace(graph, edges=edges)
+    snapshot = _snapshot({0.: [
+        _candidate("A:0", 111.319, 0., .5),
+        _candidate("A:1", .7, 0., .4),
+        _candidate("F:0", .7, math.radians(8), .4),
+    ]}, graph=graph)
+    result = RoadMatcher(_config()).step(_obs(0., 0., 112., speed=1.), snapshot)
+    assert result.status == "ambiguous"
+    assert math.isfinite(result.score_gap)
+
+
+def test_via_way_history_hypotheses_survive_window_trimming():
+    from dataclasses import replace
+    graph = _graph()
+    edges = dict(graph.edges)
+    edges["X:0"] = RoadEdge("X:0", (110,), 6, 2, ((.0001, 0.), (0., .001)), 111.319, 8., {})
+    edges["C:0"] = RoadEdge("C:0", (120,), 3, 7, ((0., .002), (0., .003)), 111.319, 8., {})
+    graph = replace(graph, edges=edges,
+                    outgoing_ids={**graph.outgoing_ids, 6: ("X:0",), 3: ("B:0", "C:0")},
+                    restrictions=(TurnRestriction(90, "A:0", 2, "C:0", "no_straight_on", ("A:1",)),))
+    layers = {
+        0.: [_candidate("A:0", 110., 0., .1), _candidate("X:0", 110., 0., 4.)],
+        1.: [_candidate("A:1", 2., 0., .1)],
+        2.: [_candidate("A:1", 54., 0., .1)],
+        3.: [_candidate("A:1", 109., 0., .1)],
+        4.: [_candidate("C:0", 2., 0., .1)],
+    }
+    snapshot = _snapshot(layers, graph=graph, use_real_router=True)
+    matcher = RoadMatcher(_config(window_size=2))
+    for time in range(5):
+        result = matcher.step(_obs(float(time), 0., [110.,113.,165.,220.,224.][time]), snapshot)
+    assert result.status == "matched"
+    assert result.candidate.edge_id == "C:0"
+    # The more likely forbidden approach must not erase the weaker legal one.
+    assert len(matcher._frames[-2].route_hypotheses[0]) == 2
+
+    layers[0.] = layers[0.][:1]
+    matcher = RoadMatcher(_config(window_size=2))
+    for time in range(5):
+        result = matcher.step(_obs(float(time), 0., [110.,113.,165.,220.,224.][time]), snapshot)
+    assert result.status == "unmatched"
 
 
 class _ScriptedSearch:

@@ -3,6 +3,7 @@
 rtklib-py 的 rtkpos.py / postpos.py 通过 `from . import config as cfg` 引用配置。
 本模块把 YAML 的 gnss: 段翻译成 params dict，调用 config.set_params() 注入。
 """
+import math
 import warnings
 
 _CONSTELLATION_MAP = None  # 懒加载
@@ -116,12 +117,15 @@ def build_params(gnss_cfg: dict) -> dict:
     params["rr_b"] = _fv(gnss_cfg["rr_b"])
 
     # err 数组: [_, base, el, bl, snr, rcvstd, satclk]
+    err_snr = _f(gnss_cfg.get("err_snr", 0.0))
+    if not math.isfinite(err_snr) or err_snr < 0.0:
+        raise ValueError("gnss.err_snr must be finite and nonnegative")
     params["err"] = [
         0,
         _f(gnss_cfg["err_base"]),
         _f(gnss_cfg["err_el"]),
         0.0,
-        0,
+        err_snr,
         0,
         _f(gnss_cfg["err_satclk"]),
     ]

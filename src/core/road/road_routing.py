@@ -61,6 +61,7 @@ class RoadRouter:
     def transition(
         self, a: RoadCandidate, b: RoadCandidate, max_distance_m: float,
         *, reverse_tolerance_m: float | None = None,
+        history: tuple[str, ...] = (),
     ) -> RouteResult | None:
         if not math.isfinite(float(max_distance_m)) and not math.isinf(float(max_distance_m)):
             return None
@@ -97,13 +98,15 @@ class RoadRouter:
             # when the target edge differs.
             return None
 
+        history_size = self.graph.restriction_history_size
+        history = _join_path(history, (a.edge_id,))[-history_size:]
         direct_middle = None
-        if edge_a.target_id == edge_b.source_id and self.graph.allows_turn(
-            a.edge_id, b.edge_id
+        if edge_a.target_id == edge_b.source_id and self.graph.allows_history_turn(
+            history, b.edge_id
         ):
             direct_middle = RouteResult(0.0, ())
 
-        if self.ubodt is not None and direct_middle is None:
+        if self.ubodt is not None and direct_middle is None and history_size == 1:
             cached = self.ubodt.lookup(a.edge_id, b.edge_id)
             if cached is not None:
                 direct_middle = cached
@@ -113,7 +116,7 @@ class RoadRouter:
             if middle_bound < -1e-9:
                 return None
             direct_middle = self._bounded_middle_route(
-                a.edge_id, b.edge_id, max(0.0, middle_bound)
+                a.edge_id, b.edge_id, max(0.0, middle_bound), history=history
             )
             if direct_middle is None:
                 return None
@@ -127,7 +130,8 @@ class RoadRouter:
         )
 
     def _bounded_middle_route(
-        self, from_edge_id: str, to_edge_id: str, bound_m: float
+        self, from_edge_id: str, to_edge_id: str, bound_m: float,
+        *, history: tuple[str, ...] = (),
     ) -> RouteResult | None:
         from_edge = self.graph.edges.get(from_edge_id)
         to_edge = self.graph.edges.get(to_edge_id)
@@ -135,40 +139,41 @@ class RoadRouter:
             return None
         start_node = from_edge.target_id
         destination_node = to_edge.source_id
-        if start_node == destination_node and self.graph.allows_turn(
-            from_edge_id, to_edge_id
+        history_size = self.graph.restriction_history_size
+        history = _join_path(history, (from_edge_id,))[-history_size:]
+        if start_node == destination_node and self.graph.allows_history_turn(
+            history, to_edge_id
         ):
             return RouteResult(0.0, ())
 
         # State includes the incoming edge: the same node can have different
         # legal exits under a from/via/to restriction.
-        queue: list[tuple[float, int, str, tuple[str, ...]]] = [
-            (0.0, start_node, from_edge_id, ())
+        queue = [
+            (0.0, start_node, history, ())
         ]
-        best: dict[tuple[int, str], float] = {(start_node, from_edge_id): 0.0}
+        best = {(start_node, history): 0.0}
         while queue:
-            distance, node_id, incoming_id, path = heapq.heappop(queue)
-            if distance > best.get((node_id, incoming_id), math.inf) + 1e-9:
+            distance, node_id, context, path = heapq.heappop(queue)
+            if distance > best.get((node_id, context), math.inf) + 1e-9:
                 continue
             if distance > bound_m + 1e-9:
                 continue
             for outgoing in _outgoing(self.graph, node_id):
-                if not self.graph.allows_turn(incoming_id, outgoing.edge_id):
+                if not self.graph.allows_history_turn(context, outgoing.edge_id):
                     continue
                 if outgoing.edge_id == to_edge_id:
-                    if self.graph.allows_turn(incoming_id, to_edge_id):
-                        return RouteResult(float(distance), path)
-                    continue
+                    return RouteResult(float(distance), path)
                 next_distance = distance + _edge_length(outgoing)
                 if next_distance > bound_m + 1e-9:
                     continue
-                state = (outgoing.target_id, outgoing.edge_id)
+                next_context = _join_path(context, (outgoing.edge_id,))[-history_size:]
+                state = (outgoing.target_id, next_context)
                 if next_distance >= best.get(state, math.inf) - 1e-9:
                     continue
                 best[state] = next_distance
                 heapq.heappush(
                     queue,
-                    (next_distance, outgoing.target_id, outgoing.edge_id,
+                    (next_distance, outgoing.target_id, next_context,
                      path + (outgoing.edge_id,)),
                 )
         return None

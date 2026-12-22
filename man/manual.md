@@ -2,6 +2,8 @@
 
 本手册详细讲解项目 YAML 配置文件中各参数的含义、**单位**、默认值、取值范围与**适用模式（松组合 LC / 紧组合 TC / 纯 GNSS）**。`data/` 配置用于 CPT 等参考数据；`data-great/rtktc-rate.yaml` 与 `data-great/rtktc-increment.yaml` 是与 GREAT-MSF campus01 单频 strict-float 对照的紧组合配置。不同数据集的噪声和星座设置不能直接混用。
 
+> **2026-12-22 更新**：补充 C/N0 名义方差定权与 robust method 0–7，并按当前实现核对 NHC、ZUPT、ZARU 的门控与调度。phone 实验参数不作为其他数据集默认值。
+
 > **当前状态（2026-09-15）**：本手册以当前源码为准。要点：
 > - RTK 浮点基线使用 `prnbias=0.03`；相位 `maxinno`（5 m）与伪距 `maxcode`（30 m）分开设置。
 > - **INS 参数分为三段**：`ins`（松紧组合共用，即 usually）、`ins_tc`（仅紧组合）、`ins_lc`（仅松组合）。
@@ -28,6 +30,7 @@
   - [2.7 单点定位参数](#27-单点定位参数)
   - [2.8 星座与信号配置](#28-星座与信号配置)
   - [2.9 基站与初始位置](#29-基站与初始位置)
+  - [2.11 C/N0 定权与 GNSS 抗差](#211-cn0-定权与-gnss-抗差)
 - [3. INS 配置 (ins / ins_tc / ins_lc)](#3-ins-配置-ins--ins_tc--ins_lc)
   - [3.0 INS 参数的三段结构](#30-ins-参数的三段结构)
   - [3.1 主开关](#31-主开关)
@@ -125,6 +128,7 @@ GNSS 配置部分参考 rtklib-py，已吸收到 `src/core/gnss/rtklib/`。
 | `err_base` | float | `0.003` | m | 基线误差 sigma |
 | `err_el` | float | `0.003` | m | 仰角误差 sigma |
 | `err_satclk` | float | `5.0e-12` | s | 卫星钟误差 sigma |
+| `err_snr` | float | `0.0` | m | C/N0 方差系数；0=不叠加 SNR 方差，须为有限非负数 |
 | `snrmax` | float | `45.0` | dB-Hz | 方差计算最大信噪比 |
 | `accelh` | float | `20.0` | m/s² | 水平加速度噪声 sigma（增大以跟踪车辆动态） |
 | `accelv` | float | `10.0` | m/s² | 垂直加速度噪声 sigma |
@@ -219,6 +223,77 @@ gnss:
 ```
 
 该功能仅支持 `ins.enabled: lc` 或 `tc`。普通 `gnss_source: external` 与内部 LC 的反向/组合批处理不支持屏蔽，配置后会在启动时报错。纯 GNSS (`ins.enabled: off`) 会告警并忽略屏蔽参数。TC 的保护上限取 `min(max_gap_s, tc.degrade.reboot_threshold)`；LC 使用 `max_gap_s`。启动校验要求每个窗口与源 GNSS 历元相交，且窗口前后都有历元；运行中若导航流尚未初始化，或距离最近一次成功 GNSS 初始化/更新超过有效上限，程序会失败退出。屏蔽不修改原始观测或 IMU 样本，也不启用滤波器降级或自动重启。
+
+### 2.11 C/N0 定权与 GNSS 抗差
+
+#### C/N0 初始观测方差
+
+`gnss.err_snr` 由 `rtklib_config_adapter` 写入 RTKLIB `nav.err[4]`。当它为正数时，码/相位的单差名义方差会增加 rover 与 base 两端 C/N0 产生的项：
+
+```text
+fact = eratio × efact[system]       # 码观测；相位采用相位频间比例
+e = fact × err_snr
+R_snr = e² × (10^(0.1·max(snrmax-CNR_rover, 0))
+            + 10^(0.1·max(snrmax-CNR_base, 0)))
+```
+
+C/N0 越低，先验观测方差越大，初始权重越低。`cnr_min` 负责剔除门限以下信号，`err_snr` 对保留的观测连续调整初始方差。
+
+RTD/RTK 双差将参考星和目标星单差方差构造成完整 `R0`，其中保留由共享参考星产生的非对角协方差。TC 开启 GNSS 抗差时，`gnss.keep_elevation_snr_variance` 默认 `false`，名义 `R0` 不包含仰角和 C/N0 方差项；设为 `true` 后 robust 也沿用含 `err_el`、`err_snr` 的原始名义模型，便于与未抗差基线作同 R0 比较。phone 与 phone1515 的载噪比实验采用 `err_snr: 0.002`、`snrmax: 45.0` 和 `keep_elevation_snr_variance: true`。
+
+#### GNSS 抗差配置
+
+`robust` 是与 `gnss`、`ins` 同级的顶层段。`enabled` 默认 `false`。当前 method 编号与名称如下。
+
+| method | 名称 | 处理方式 |
+|---:|---|---|
+| 0 | `none` | 透传原始 R |
+| 1 | `igg3_quartile` | 四分位尺度 IGG3 |
+| 2 | `igg3_classic` | 经典 IGG3，兼容别名 `igg3` |
+| 3 | `huber` | Huber 连续降权 |
+| 4 | `median` | median 尺度降权 |
+| 5 | `madr` | 按观测组 MAD 检验，异常行用高方差降低权重 |
+| 6 | `glm` | Gaussian–Laplace 混合权模型及外层迭代 EKF |
+| 7 | `madr_glm` | 分系统 MAD 初筛、GLM 逐行降权及外层迭代 EKF |
+
+robust 启用而未提供 `method` 时默认 `igg3_classic`；未提供 `sources` 时默认为 `gnss/nhc/zupt/zaru`。要复现 GNSS 专用抗差应明确写 `sources: [gnss]` 与阶段覆盖。`nominal_sigma_scale` 缺省 `1.0`，仅在大于 1 时对名义 R 做固定尺度校准。
+
+method 0–5 单次调整观测方差。method 6/7 以固定的先验 `x0/P0` 迭代计算权重和候选状态，收敛后只提交一次 Joseph 更新。权重变换为 `R_eff = D @ R0 @ D`，其中 `D[i,i]=sqrt(variance_factor[i])`，从而保留双差协方差相关项。method 7 保留第一次迭代的 MAD 硬拒绝掩码，后续 GLM 迭代不重新接受这些行。稀疏码组触发池化时使用临时分组视图，物理观测行身份和原始 R0 不变。
+
+```yaml
+gnss:
+  err_snr: 0.002
+  snrmax: 45.0
+  keep_elevation_snr_variance: true
+
+robust:
+  enabled: true
+  method: 7
+  sources: [gnss]
+  stage_defaults:
+    tc: 7
+    initialization: none
+    standalone: none
+    motion: none
+  failure_policy: reject
+  max_inflation: 1000000.0
+  iterative_ekf:
+    max_iterations: 10
+    state_tolerance: 0.0001
+    weight_tolerance: 0.0001
+  parameters:
+    madr_glm:
+      min_samples: 6
+      mad_min_samples: 4
+      em_max_iterations: 10
+      em_tolerance: 0.001
+      max_row_inflation: 50.0
+      mad_k: 3.0
+      downweight_trigger: 3.0
+      adaptive_pool_threshold: 5
+```
+
+`stage_defaults` 可按 `tc`、`lc`、`initialization`、`standalone`、`motion` 指定各阶段方法。迭代 method 6/7 未配置 initialization 或 motion 时，这两类阶段自动使用 `none`。method 7 默认至少 6 行才拟合 GLM，MAD 单组至少 4 行，MAD 阈值 3，单行最大方差因子 50，EM 最多迭代 10 次。少样本退化时按全局码 MAD、跳过分组或名义因子处理，具体取决于观测组和阶段。`failure_policy` 取 `reject`、`nominal` 或 `mad_only`。GLM 不收敛时 method 7 先尝试 MAD-only，之后才按策略处理；全体物理观测行均被 MAD 拒绝时不走名义 R fallback。`robust.max_sigma_scale` 已移除，使用它会报错。
 
 ---
 
@@ -338,13 +413,18 @@ ins_lc:                    # 仅 ins.enabled=lc 生效 (TC 模式下休眠)
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `nhc_enable` | int | `0` | NHC（非完整性约束）开关：0=关 / 1=开 |
+| `nhc_enable` | int | `0` | NHC 开关：`0`=关闭，非零=开启；当前观测维数由 `nhc_axis` 决定 |
 | `zupt_enable` | int | `0` | ZUPT（零速更新）开关：0=关 / 1=3D 零速更新 |
 | `zaru_enable` | int | `0` | ZARU（零角速率更新）开关：0=关 / 1=零角速率更新 |
 
-**约束互斥逻辑**：
-- 静态（GNSS 速度 < `static_speed_threshold`）：ZUPT + ZARU（互斥于 NHC）
-- 运动：NHC + 里程计（互斥于 ZUPT/ZARU；NHC 与里程计约束同一条 `v^v` 的不同分量，不互斥）
+`MotionConstraintManager` 用 IMU 滑窗检测和当前 INS 速度范数共同判断运动状态。速度严格大于 `static_max_vel` 时直接归为运动，小于或等于该值时还需通过 `static_detect_method` 指定的 IMU 检验。该门控不是只按 GNSS 速度阈值决定。
+
+调度分支如下。
+
+- 静止分支只调度已启用且到达抽取周期的 ZUPT/ZARU，不调度 NHC 或里程计。
+- 运动分支按里程计前向速度、NHC 侧向和垂向速度的次序调度。NHC 与里程计可同时使用，因为它们作用于车辆 FRD 系的不同速度分量。
+- “互斥”表示静止与运动分支的调度互斥。不同 IMU 历元可以分别进入不同分支。
+- 各观测还须通过自身速度/角速率 guard 和预热条件；开关为 1 不保证每个历元都接受更新。
 
 里程计开关 `odometer_enable` 与输入文件配置见 [3.13 里程计配置](#313-里程计配置odometer)。
 
@@ -458,11 +538,16 @@ ins_lc:                    # 仅 ins.enabled=lc 生效 (TC 模式下休眠)
 
 | 参数 | 类型 | 默认值 | 单位 | 说明 |
 |------|------|--------|------|------|
-| `nhc_std` | float | `0.05` | m/s | NHC 速度观测标准差 |
-| `nhc_max_vel` | float | `0.5` | m/s | NHC 单维速度 guard（侧向速度超此值跳过该维） |
-| `nhc_max_gyro` | float | `30.0` | deg/s | NHC 角速率 guard（剧烈转弯跳过整个 NHC） |
-| `nhc_decimation` | int | `5` | epoch | NHC 抽样间隔（5=100Hz 下 20Hz） |
+| `nhc_axis` | str | `"2d"` | — | `2d`=FRD 侧向和垂向，`lateral`=仅侧向 |
+| `nhc_std` | float | `0.1` | m/s | NHC 基础速度观测标准差 |
+| `nhc_attitude_std_deg` | float | `3.0` | deg | 安装姿态先验不确定度传播到 NHC 的 R |
+| `nhc_max_vel` | float | `0.5` | m/s | 每个 NHC 观测分量的残差 guard，超限仅剔除该维 |
+| `nhc_max_gyro` | float | `30.0` | deg/s | 补偿角速度 guard，达到阈值跳过整次 NHC |
+| `nhc_min_vel` | float | `0.0` | m/s | INS 速度范数下限；0=不增加低速下限 |
+| `nhc_decimation` | int | `1` | count | 触发计数器门限，默认每 2 次可调度运动调用触发一次 |
 | `nhc_warmup` | int | LC `1` / TC `30` | epoch | NHC 预热历元数（**共用参数**，两种模式的缺省值不同；见 3.0.1 末尾说明） |
+
+`DecimationCounter` 先判断当前计数是否达到门限，再将计数递增。因此门限 `N` 实际每 `N+1` 次 eligible 调用触发，门控失败仍消耗该次机会。100 Hz 连续运动下 `nhc_decimation: 10` 的候选率约 9.1 Hz。TC `nhc_warmup: 30` 以 GNSS 量测计数预热。`nhc_enable` 的历史整数策略值不会在当前实现里直接选择观测维数，使用 `nhc_axis` 设置维数。
 
 ### 3.10 ZUPT 配置
 
@@ -475,6 +560,8 @@ ins_lc:                    # 仅 ins.enabled=lc 生效 (TC 模式下休眠)
 | `zupt_max_gyro` | float | `10.0` | deg/s | ZUPT 角速率 guard |
 | `zupt_min_count` | int | `15` | epoch | ZUPT 最小间隔 |
 
+ZUPT 生成三维 ECEF 零速度观测。仅在检测为静止时进入候选调度，并要求速度范数严格小于 `zupt_max_vel`、角速度范数严格小于 `zupt_max_gyro`。`zupt_min_count: 15` 实际每 16 次静止分支调用触发一次候选。
+
 ### 3.11 ZARU 配置
 
 **适用模式**：松紧组合共用 —— 写入 `ins` 段。
@@ -485,6 +572,9 @@ ins_lc:                    # 仅 ins.enabled=lc 生效 (TC 模式下休眠)
 | `zaru_max_vel` | float | `0.1` | m/s | ZARU 速度 guard |
 | `zaru_max_gyro` | float | `5.0` | deg/s | ZARU 角速率 guard |
 | `zaru_min_count` | int | `100` | epoch | ZARU 最小间隔 |
+| `zaru_average_samples` | int | `0` | sample | 同一连续静止段陀螺均值样本数；0=单样本 |
+
+ZARU 使用同一静止分支，观测陀螺零偏。开启均值时 R 按样本数缩小；离开静止段会清空陀螺窗口。速度与角速率 guard 与 ZUPT 分开应用，`zaru_min_count: 100` 实际每 101 次静止分支调用触发一次候选。
 
 ### 3.12 静态检测配置
 
@@ -493,6 +583,7 @@ ins_lc:                    # 仅 ins.enabled=lc 生效 (TC 模式下休眠)
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
 | `static_detect_method` | str | `"GLRT"` | 检测方法：`GLRT`/`MV`/`MAG`/`ARE`/`ALL` |
+| `static_max_vel` | float | `0.5` | m/s | 速度范数达到此值直接判运动；较低速度还需通过 IMU 窗口检验 |
 | `static_window_size` | int | `20` | 滑动窗口大小 [epoch]（100Hz 下 0.2s） |
 | `static_sig_gyro` | float | `0.1` | 陀螺噪声 σ [rad/s] |
 | `static_sig_accl` | float | `0.1` | 加计噪声 σ [m/s²] |
@@ -500,6 +591,8 @@ ins_lc:                    # 仅 ins.enabled=lc 生效 (TC 模式下休眠)
 | `static_gamma_mv` | float | `50.0` | MV 阈值 |
 | `static_gamma_mag` | float | `50.0` | MAG 阈值 |
 | `static_gamma_are` | float | `50.0` | ARE 阈值 |
+
+当前实际静止判断为 IMU 窗口检验与 INS 速度门控共同通过。速度范数严格大于 `static_max_vel`（默认 `0.5 m/s`）即判为运动，速度小于或等于该值才运行 GLRT/MV/MAG/ARE/ALL。实际 ZUPT 仍有更严的 `zupt_max_vel` guard。因此 `static_max_vel` 是静止检测预筛，不会自动放宽零速观测的可用速度。
 
 ### 3.13 里程计配置（odometer）
 

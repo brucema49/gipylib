@@ -56,6 +56,7 @@ class TcStateIndex(StateIndex):
         si.vehicle_rotation_dim = base.vehicle_rotation_dim
         si.vehicle_rotation_model = base.vehicle_rotation_model
         si.vehicle_translation = base.vehicle_translation
+        si.vehicle_extrinsics_enabled = base.vehicle_extrinsics_enabled
         si.dim = base.dim
         # 扩展 GNSS 参数块
         si.mode = mode

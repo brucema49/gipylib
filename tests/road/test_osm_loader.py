@@ -113,6 +113,32 @@ def test_load_local_osm_builds_split_directed_multigraph_and_metadata(road_fixtu
     assert not graph.allows_turn(incoming.edge_id, restricted.edge_id)
 
 
+def test_via_way_restriction_is_expanded_and_survives_cache(tmp_path):
+    from src.core.road.road_cache import RoadCache
+    path = tmp_path / "via.osm"
+    path.write_text("""<osm version="0.6">
+    <node id="1" lat="0" lon="0"/><node id="2" lat="0" lon=".001"/>
+    <node id="3" lat="0" lon=".002"/><node id="4" lat="0" lon=".003"/>
+    <node id="5" lat="0" lon=".004"/><node id="6" lat=".001" lon=".003"/>
+    <way id="10"><nd ref="1"/><nd ref="2"/><tag k="highway" v="primary"/><tag k="oneway" v="yes"/></way>
+    <way id="11"><nd ref="2"/><nd ref="3"/><nd ref="4"/><tag k="highway" v="primary"/><tag k="oneway" v="yes"/></way>
+    <way id="12"><nd ref="4"/><nd ref="5"/><tag k="highway" v="primary"/><tag k="oneway" v="yes"/></way>
+    <way id="13"><nd ref="4"/><nd ref="6"/><tag k="highway" v="primary"/><tag k="oneway" v="yes"/></way>
+    <relation id="90"><member type="way" ref="10" role="from"/><member type="way" ref="11" role="via"/>
+    <member type="way" ref="12" role="to"/><tag k="type" v="restriction"/>
+    <tag k="restriction" v="no_straight_on"/></relation></osm>""", encoding="utf-8")
+    graph = load_network(_artifact(path), _config())
+    restriction, = graph.restrictions
+    assert restriction.via_edges
+    history = (restriction.from_edge, *restriction.via_edges)
+    assert not graph.allows_history_turn(history, restriction.to_edge)
+    cache = RoadCache(tmp_path / "cache")
+    cache.save_graph(graph)
+    loaded = cache.load_graph(graph.snapshot_id)
+    assert loaded.restrictions == graph.restrictions
+    assert not loaded.allows_history_turn(history, restriction.to_edge)
+
+
 def test_snapshot_id_is_stable_without_explicit_metadata(road_fixture_dir):
     first_path = road_fixture_dir / "a.osm"
     second_path = road_fixture_dir / "b.osm"

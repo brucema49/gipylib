@@ -11,10 +11,10 @@ from typing import Iterable
 
 import numpy as np
 
-from src.core.ins.constraints import _build_R_b_v
 from src.core.ins.earth_param import llh2ecef
 
 from .road_config import RoadConfig
+from .road_geometry import context_vehicle_rotation
 from .road_routing import RoadRouter
 from .road_types import (
     MatchResult,
@@ -50,6 +50,14 @@ def _normalize_scores(scores: list[float]) -> None:
 
 
 @dataclass
+class _HistoryHypothesis:
+    score: float
+    previous_index: int | None
+    previous_history: tuple[str, ...]
+    route: RouteResult | None
+
+
+@dataclass
 class _ViterbiFrame:
     obs: RoadMatchInput
     candidates: list[RoadCandidate]
@@ -59,6 +67,9 @@ class _ViterbiFrame:
     routes: list[RouteResult | None]
     snapshot: RoadMapSnapshot
     reinitialized: bool = False
+    continuation_groups: list[list[int]] | None = None
+    route_histories: list[tuple[str, ...]] | None = None
+    route_hypotheses: list[dict[tuple[str, ...], _HistoryHypothesis]] | None = None
 
 
 class RoadMatcher:
@@ -166,14 +177,25 @@ class RoadMatcher:
             frame = frames[index]
             frame.previous = [None] * len(frame.candidates)
             frame.routes = [None] * len(frame.candidates)
+            history_size = getattr(frame.snapshot.graph, "restriction_history_size", 1)
+            frame.route_histories = [(candidate.edge_id,) for candidate in frame.candidates]
             if index == 0 or not frame.candidates or not frames[index - 1].candidates:
                 frame.scores = list(frame.emissions)
                 _normalize_scores(frame.scores)
                 frame.reinitialized = index == 0
                 last_has_score = any(math.isfinite(score) for score in frame.scores)
+                if history_size > 1:
+                    frame.route_hypotheses = [
+                        {(candidate.edge_id,): _HistoryHypothesis(score, None, (), None)}
+                        if math.isfinite(score) else {}
+                        for candidate, score in zip(frame.candidates, frame.scores)
+                    ]
                 continue
 
             previous_frame = frames[index - 1]
+            if history_size > 1:
+                last_has_score = self._recompute_history_frame(previous_frame, frame, history_size)
+                continue
             bound = self._max_transition_distance(previous_frame.obs, frame.obs)
             frame.scores = [-math.inf] * len(frame.candidates)
             any_transition = False
@@ -181,6 +203,7 @@ class RoadMatcher:
                 best_score = -math.inf
                 best_previous: int | None = None
                 best_route: RouteResult | None = None
+                best_history = (current_candidate.edge_id,)
                 for previous_index, previous_candidate in enumerate(previous_frame.candidates):
                     if not math.isfinite(previous_frame.scores[previous_index]):
                         continue
@@ -190,9 +213,10 @@ class RoadMatcher:
                         continue
                     reverse_tolerance = self._reverse_tolerance_for(
                         previous_candidate, current_candidate, frame.obs)
+                    history = previous_frame.route_histories[previous_index] if previous_frame.route_histories else (previous_candidate.edge_id,)
                     route = self._transition_route(
                         frame.snapshot.router, previous_candidate,
-                        current_candidate, bound, reverse_tolerance)
+                        current_candidate, bound, reverse_tolerance, history)
                     if route is None:
                         continue
                     score = previous_frame.scores[previous_index] + self._transition_score(
@@ -202,15 +226,62 @@ class RoadMatcher:
                         best_score = score
                         best_previous = previous_index
                         best_route = route
+                        best_history = _join_path(history, route.path_edge_ids)[-history_size:]
                 if best_previous is not None and math.isfinite(best_score):
                     frame.scores[current_index] = frame.emissions[current_index] + best_score
                     frame.previous[current_index] = best_previous
                     frame.routes[current_index] = best_route
+                    frame.route_histories[current_index] = best_history
                     any_transition = True
             _normalize_scores(frame.scores)
             frame.reinitialized = not any_transition
             last_has_score = any(math.isfinite(score) for score in frame.scores)
         return last_has_score
+
+    def _recompute_history_frame(self, previous, frame, history_size):
+        """Viterbi over (directed candidate, restriction context).
+
+        Two routes reaching the same edge may have different legal exits.
+        Keep those states separately even if their position scores differ.
+        """
+        bound = self._max_transition_distance(previous.obs, frame.obs)
+        frame.route_hypotheses = [{} for _ in frame.candidates]
+        frame.scores = [-math.inf] * len(frame.candidates)
+        for j, current in enumerate(frame.candidates):
+            destination = frame.route_hypotheses[j]
+            for i, prior in enumerate(previous.candidates):
+                if (self._is_opposite_switch(prior, current)
+                        and not self._has_opposite_motion_evidence(previous.obs, frame.obs)):
+                    continue
+                tolerance = self._reverse_tolerance_for(prior, current, frame.obs)
+                for history, hypothesis in previous.route_hypotheses[i].items():
+                    if not math.isfinite(hypothesis.score):
+                        continue
+                    route = self._transition_route(frame.snapshot.router, prior, current,
+                                                   bound, tolerance, history)
+                    if route is None:
+                        continue
+                    context = _join_path(history, route.path_edge_ids)[-history_size:]
+                    score = (hypothesis.score + self._transition_score(previous.obs, frame.obs, route)
+                             + frame.emissions[j])
+                    existing = destination.get(context)
+                    if math.isfinite(score) and (existing is None or score > existing.score):
+                        destination[context] = _HistoryHypothesis(score, i, history, route)
+            if destination:
+                context, best = max(destination.items(), key=lambda item: item[1].score)
+                frame.scores[j] = best.score
+                frame.routes[j] = best.route
+                frame.previous[j] = best.previous_index
+                frame.route_histories[j] = context
+        finite = [score for score in frame.scores if math.isfinite(score)]
+        frame.reinitialized = not finite
+        if finite:
+            maximum = max(finite)
+            _normalize_scores(frame.scores)
+            for contexts in frame.route_hypotheses:
+                for hypothesis in contexts.values():
+                    hypothesis.score -= maximum
+        return bool(finite)
 
     def _segment_length_en(self, frame: _ViterbiFrame, edge, segment: int) -> float | None:
         road_frame = getattr(frame.snapshot, "frame", None)
@@ -261,6 +332,9 @@ class RoadMatcher:
         edge_second = edges.get(second.edge_id)
         if edge_first is None or edge_second is None:
             return False
+        restricted = getattr(frame.snapshot.graph, "via_restricted_edges", ())
+        if first.edge_id in restricted or second.edge_id in restricted:
+            return False
         if edge_first.target_id == edge_second.source_id:
             previous, current = first, second
             previous_edge, current_edge = edge_first, edge_second
@@ -276,6 +350,23 @@ class RoadMatcher:
             getattr(self.config, "continuation_max_angle_deg", 15.0)))
         if abs(_wrap_angle(previous.heading_rad - current.heading_rad)) > max_angle:
             return False
+        # Check alternatives in the graph too: top-K may temporarily omit
+        # an otherwise legal shallow fork at this shared node.
+        outgoing = getattr(frame.snapshot.graph, "outgoing", None)
+        if callable(outgoing) and callable(allows_turn):
+            for alternative in outgoing(previous_edge.target_id):
+                if alternative.edge_id == current.edge_id or not allows_turn(previous.edge_id, alternative.edge_id):
+                    continue
+                geometry = alternative.geometry_lonlat
+                if len(geometry) < 2:
+                    continue
+                lon0, lat0 = geometry[0]
+                lon1, lat1 = geometry[1]
+                east = (lon1 - lon0) * math.cos(math.radians(lat0))
+                north = lat1 - lat0
+                if math.hypot(east, north) > 0 and abs(_wrap_angle(
+                        math.atan2(east, north) - previous.heading_rad)) <= max_angle:
+                    return False
         gap = float(getattr(self.config, "continuation_max_position_gap_m", 5.0))
         try:
             previous_length = float(previous_edge.length_m)
@@ -295,6 +386,8 @@ class RoadMatcher:
         return True
 
     def _continuation_groups(self, frame: _ViterbiFrame) -> list[list[int]]:
+        if frame.continuation_groups is not None:
+            return frame.continuation_groups
         count = len(frame.candidates)
         parent = list(range(count))
 
@@ -304,18 +397,37 @@ class RoadMatcher:
                 index = parent[index]
             return index
 
+        # Only merge a non-branching directed chain. A shared predecessor
+        # must not transitively collapse two shallow-angle fork hypotheses.
+        edges = getattr(frame.snapshot.graph, "edges", None)
+        if not isinstance(edges, dict):
+            return [[i] for i in range(count)]
+        successors = [[] for _ in range(count)]
+        predecessors = [[] for _ in range(count)]
         for first in range(count):
-            for second in range(first + 1, count):
-                if self._is_continuation(
-                    frame, frame.candidates[first], frame.candidates[second]
-                ):
-                    root_first, root_second = find(first), find(second)
-                    if root_first != root_second:
-                        parent[root_second] = root_first
+            for second in range(count):
+                if first == second:
+                    continue
+                a, b = frame.candidates[first], frame.candidates[second]
+                if (edges.get(a.edge_id) is not None and edges.get(b.edge_id) is not None
+                        and edges[a.edge_id].target_id == edges[b.edge_id].source_id
+                        and self._is_continuation(frame, a, b)):
+                    successors[first].append(second)
+                    predecessors[second].append(first)
+        for first, options in enumerate(successors):
+            if len(options) != 1:
+                continue
+            second = options[0]
+            if len(predecessors[second]) != 1:
+                continue
+            root_first, root_second = find(first), find(second)
+            if root_first != root_second:
+                parent[root_second] = root_first
         groups: dict[int, list[int]] = {}
         for index in range(count):
             groups.setdefault(find(index), []).append(index)
-        return list(groups.values())
+        frame.continuation_groups = list(groups.values())
+        return frame.continuation_groups
 
     @staticmethod
     def _group_of(groups: list[list[int]], index: int) -> list[int]:
@@ -473,9 +585,12 @@ class RoadMatcher:
 
     def _transition_route(
         self, router, previous: RoadCandidate, current: RoadCandidate,
-        bound: float, reverse_tolerance: float,
+        bound: float, reverse_tolerance: float, history: tuple[str, ...] = (),
     ):
         base = float(getattr(self.config, "reverse_tolerance_m", 2.0))
+        if isinstance(router, RoadRouter) and router.graph.restriction_history_size > 1:
+            return router.transition(previous, current, bound,
+                                     reverse_tolerance_m=reverse_tolerance, history=history)
         if reverse_tolerance > base + 1e-12 and isinstance(router, RoadRouter):
             return router.transition(
                 previous, current, bound, reverse_tolerance_m=reverse_tolerance)
@@ -521,6 +636,18 @@ class RoadMatcher:
             [frame], 0, index, trace=[(0, index)], restart_reason="initial")
 
     def _trace(self, frames: list[_ViterbiFrame], frame_index: int, candidate_index: int):
+        if frames[frame_index].route_hypotheses is not None:
+            history = frames[frame_index].route_histories[candidate_index]
+            result = []
+            for i in range(frame_index, -1, -1):
+                hypothesis = frames[i].route_hypotheses[candidate_index].get(history)
+                if hypothesis is None:
+                    break
+                result.append((i, candidate_index, history))
+                if hypothesis.previous_index is None:
+                    break
+                candidate_index, history = hypothesis.previous_index, hypothesis.previous_history
+            return list(reversed(result))
         trace: list[tuple[int, int]] = []
         current_frame = frame_index
         current_index: int | None = candidate_index
@@ -537,10 +664,13 @@ class RoadMatcher:
     ) -> tuple[str, ...]:
         if not trace:
             return ()
-        first_frame, first_index = trace[0]
+        first_frame, first_index = trace[0][:2]
         path = (frames[first_frame].candidates[first_index].edge_id,)
-        for frame_index, candidate_index in trace[1:]:
-            route = frames[frame_index].routes[candidate_index]
+        for entry in trace[1:]:
+            frame_index, candidate_index = entry[:2]
+            frame = frames[frame_index]
+            route = (frame.route_hypotheses[candidate_index][entry[2]].route
+                     if len(entry) == 3 else frame.routes[candidate_index])
             current_edge = frames[frame_index].candidates[candidate_index].edge_id
             path = _join_path(path, route.path_edge_ids if route else (), (current_edge,))
         return path
@@ -635,10 +765,15 @@ class RoadMatcher:
         if gap is not None and gap > float(getattr(self.config, "max_gap_s", 5.0)):
             self._frames.clear()
             restart_reason = "gap"
+        if self._frames and getattr(snapshot.graph, "restriction_history_size", 1) > 1:
+            if obs.timestamp - self._frames[-1].obs.timestamp > float(getattr(self.config, "max_gap_s", 5.0)):
+                self._frames.clear()
+                restart_reason = "gap"
 
         frame = self._make_frame(obs, snapshot)
         if not frame.candidates:
-            self._frames.clear()
+            if getattr(snapshot.graph, "restriction_history_size", 1) <= 1:
+                self._frames.clear()
             return self._empty_result(obs, snapshot, "no_candidate")
 
         if str(getattr(self.config, "matcher", "hmm")) == "nearest":
@@ -658,7 +793,15 @@ class RoadMatcher:
                 first.reinitialized = True
         start_index = 0 if len(self._frames) == 1 else len(self._frames) - 1
         if not self._recompute(self._frames, start_index):
-            self._frames.clear()
+            # A rejected transition must not immediately erase a known
+            # approach to a via-way restriction and allow the same exit
+            # on the very next sample.
+            if getattr(snapshot.graph, "restriction_history_size", 1) > 1 and len(self._frames) > 1:
+                self._frames.pop()
+                if obs.timestamp - self._frames[-1].obs.timestamp > float(getattr(self.config, "max_gap_s", 5.0)):
+                    self._frames.clear()
+            else:
+                self._frames.clear()
             return self._empty_result(obs, snapshot, "no_transition")
         current = self._frames[-1]
         index = max(range(len(current.scores)), key=current.scores.__getitem__)
@@ -679,12 +822,12 @@ class RoadMatcher:
                 part = frames[start:index]
                 best_index = max(range(len(part[-1].scores)), key=part[-1].scores.__getitem__)
                 selected: list[int | None] = [None] * len(part)
-                current: int | None = best_index
-                for part_index in range(len(part) - 1, -1, -1):
-                    selected[part_index] = current
-                    if current is None:
-                        break
-                    current = part[part_index].previous[current]
+                histories = {}
+                for entry in self._trace(part, len(part)-1, best_index):
+                    part_index, candidate_index = entry[:2]
+                    selected[part_index] = candidate_index
+                    if len(entry) == 3:
+                        histories[part_index] = entry[2]
                 path: tuple[str, ...] = ()
                 streak = 0
                 for part_index, candidate_index in enumerate(selected):
@@ -694,7 +837,8 @@ class RoadMatcher:
                     original_index = candidate_index
                     candidate_index = self._preferred_in_group(frame, candidate_index)
                     candidate = frame.candidates[candidate_index]
-                    route = frame.routes[original_index]
+                    route = (frame.route_hypotheses[original_index][histories[part_index]].route
+                             if part_index in histories else frame.routes[original_index])
                     if not path:
                         path = (candidate.edge_id,)
                         streak = 1
@@ -748,6 +892,12 @@ class RoadMatcher:
     ) -> list[MatchResult]:
         """Run full-trajectory Viterbi, while preserving gaps as unmatched rows."""
         self.reset()
+        if getattr(snapshot.graph, "restriction_history_size", 1) > 1:
+            # Preserve known turn histories across short failed associations;
+            # the causal path is safer than segment-local offline resets.
+            results = [self.step(obs, snapshot) for obs in observations]
+            self.reset()
+            return results
         if str(getattr(self.config, "matcher", "hmm")) == "nearest":
             results: list[MatchResult] = []
             last_timestamp: float | None = None
@@ -871,11 +1021,10 @@ class RoadMatchProvider:
         speed = float(np.linalg.norm(velocity_en))
 
         try:
-            imu_angle = np.asarray(context.imu_angle, dtype=np.float64).reshape(-1)
-            if imu_angle.size >= 2 and np.all(np.isfinite(imu_angle[:2])):
-                forward_b = _build_R_b_v(float(imu_angle[0]), float(imu_angle[1]))[0]
-            else:
-                forward_b = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            vehicle_rotation = context_vehicle_rotation(context)
+            if vehicle_rotation.shape != (3, 3) or not np.all(np.isfinite(vehicle_rotation)):
+                raise ValueError("invalid vehicle rotation")
+            forward_b = vehicle_rotation[0]
         except (TypeError, ValueError):
             forward_b = np.array([1.0, 0.0, 0.0], dtype=np.float64)
         forward_en = horizontal @ (rotation @ forward_b)

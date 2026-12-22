@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Mapping
@@ -68,6 +69,7 @@ class TurnRestriction:
     via_node: int
     to_edge: str
     restriction: str
+    via_edges: tuple[str, ...] = ()
 
     @property
     def is_only(self) -> bool:
@@ -100,7 +102,7 @@ class RoadGraph:
         via_node = incoming.target_id
         matching = tuple(
             item for item in self.restrictions
-            if item.from_edge == from_edge and item.via_node == via_node
+            if not item.via_edges and item.from_edge == from_edge and item.via_node == via_node
         )
         if any(item.is_prohibitory and item.to_edge == to_edge for item in matching):
             return False
@@ -113,6 +115,37 @@ class RoadGraph:
         if any(not item.is_prohibitory and not item.is_only for item in matching):
             return False
         return True
+
+    @cached_property
+    def restriction_history_size(self) -> int:
+        return max((len(r.via_edges) + 1 for r in self.restrictions if r.via_edges), default=1)
+
+    @cached_property
+    def via_restricted_edges(self) -> frozenset[str]:
+        return frozenset(edge for r in self.restrictions if r.via_edges
+                         for edge in (r.from_edge, *r.via_edges, r.to_edge))
+
+    def allows_history_turn(self, history: tuple[str, ...], outgoing: str) -> bool:
+        if not history or not self.allows_turn(history[-1], outgoing):
+            return False
+        if self.restriction_history_size == 1:
+            return True
+        only = {}
+        for restriction in self.restrictions:
+            if not restriction.via_edges:
+                continue
+            prefix = (restriction.from_edge, *restriction.via_edges)
+            if restriction.is_prohibitory:
+                if history[-len(prefix):] == prefix and outgoing == restriction.to_edge:
+                    return False
+            elif restriction.is_only:
+                # A relation may resolve to multiple legal directed paths.
+                # Any matching prefix may permit the next edge.
+                path = (*prefix, restriction.to_edge)
+                for size in range(1, len(path)):
+                    if history[-size:] == path[:size]:
+                        only.setdefault(restriction.relation_id, set()).add(path[size])
+        return all(outgoing in alternatives for alternatives in only.values())
 
     @property
     def edge_projection_index(self) -> Mapping[str, tuple[LonLat, ...]]:
@@ -173,6 +206,7 @@ class RoadEpochContext:
     is_static: bool
     meas_count: int
     last_gnss_update_time: float | None
+    vehicle_rotation_b_v: np.ndarray | None = None
 
 
 @dataclass(frozen=True)

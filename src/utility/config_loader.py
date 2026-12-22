@@ -636,6 +636,12 @@ def load_config(path) -> dict:
             f"got '{gnss_source}'"
         )
 
+    if "err_snr" in cfg["gnss"]:
+        err_snr = float(cfg["gnss"]["err_snr"])
+        if not math.isfinite(err_snr) or err_snr < 0.0:
+            raise ValueError("gnss.err_snr must be finite and nonnegative")
+        cfg["gnss"]["err_snr"] = err_snr
+
     _validate_road_config(cfg, ins_enabled, gnss_source)
 
     # Validate the reader-facing raw-band domain at the configuration

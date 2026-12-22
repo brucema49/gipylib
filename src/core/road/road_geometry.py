@@ -12,8 +12,32 @@ from typing import Sequence
 import numpy as np
 
 from src.core.ins.earth_param import cal_Ce2n, llh2ecef
+from src.core.ins.constraints import _build_R_b_v
 
 from .road_types import EastNorth, Projection
+
+
+def uses_vehicle_extrinsics(si) -> bool:
+    """Use the same selected mounting model as the motion constraints."""
+    return bool(getattr(si, "vehicle_extrinsics_enabled", False)
+                or getattr(si, "has_vehicle_rotation", lambda: False)()
+                or getattr(si, "has_vehicle_translation", lambda: False)())
+
+
+def vehicle_geometry(state, si):
+    """Return vehicle rotation and reference-point lever arm in the body frame."""
+    if uses_vehicle_extrinsics(si):
+        return (np.asarray(state.vehicle_rotation_b_v, dtype=np.float64),
+                np.asarray(state.vehicle_leverarm_b, dtype=np.float64))
+    angles = np.asarray(getattr(state, "imu_angle", np.zeros(2)), dtype=np.float64)
+    return (_build_R_b_v(*angles),
+            np.asarray(getattr(state, "imu_leverarm", np.zeros(3)), dtype=np.float64))
+
+
+def context_vehicle_rotation(context):
+    if context.vehicle_rotation_b_v is not None:
+        return context.vehicle_rotation_b_v
+    return _build_R_b_v(*context.imu_angle)
 
 
 @dataclass(frozen=True)

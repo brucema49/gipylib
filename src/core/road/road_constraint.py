@@ -10,11 +10,12 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from src.core.ins.constraints import _build_R_b_v
 from src.core.ins.earth_param import llh2ecef
+from src.core.ins.mounting_rotation import rotation_error_basis
 from src.core.ins.transfer_matrix import skew
 
 from .road_config import RoadConfig
+from .road_geometry import uses_vehicle_extrinsics, vehicle_geometry
 from .road_types import RoadConstraintResult, RoadMeasurement, RoadRow
 
 if TYPE_CHECKING:
@@ -77,9 +78,13 @@ class RoadConstraint:
         H_rows: list[np.ndarray] = []
         variance_rows: list[float] = []
         row_labels: list[RoadRow] = []
-        imu_leverarm = np.asarray(
-            getattr(state, "imu_leverarm", np.zeros(3)), dtype=np.float64
-        )
+        use_extrinsics = uses_vehicle_extrinsics(si)
+        try:
+            R_b_v, imu_leverarm = vehicle_geometry(state, si)
+        except (AttributeError, TypeError, ValueError):
+            return RoadConstraintResult(None, (), None, self._append_reason(reasons, "invalid_state"))
+        if R_b_v.shape != (3, 3) or not np.all(np.isfinite(R_b_v)):
+            return RoadConstraintResult(None, (), None, self._append_reason(reasons, "invalid_state"))
         if imu_leverarm.shape != (3,) or not np.all(np.isfinite(imu_leverarm)):
             return RoadConstraintResult(
                 None, (), None, self._append_reason(reasons, "invalid_state")
@@ -111,7 +116,9 @@ class RoadConstraint:
                 H_row = np.zeros(n, dtype=np.float64)
                 H_row[si.pos:si.pos + 3] = lateral_gradient
                 H_row[si.att:si.att + 3] = -lateral_gradient @ skew(lever_e)
-                if si.has_imu_leverarm():
+                if use_extrinsics and si.has_vehicle_translation():
+                    H_row[si.vehicle_translation:si.vehicle_translation + 3] = lateral_gradient @ C_b_e
+                elif not use_extrinsics and si.has_imu_leverarm():
                     H_row[si.imu_leverarm:si.imu_leverarm + 3] = \
                         lateral_gradient @ C_b_e
                 Z_rows.append(lateral - float(target))
@@ -121,13 +128,6 @@ class RoadConstraint:
                 continue
 
             if row == "heading":
-                imu_angle = np.asarray(
-                    getattr(state, "imu_angle", np.zeros(2)), dtype=np.float64
-                )
-                if imu_angle.shape != (2,) or not np.all(np.isfinite(imu_angle)):
-                    self._append_reason_in_place(reasons, "heading:invalid")
-                    continue
-                R_b_v = _build_R_b_v(float(imu_angle[0]), float(imu_angle[1]))
                 forward_e = C_b_e @ R_b_v.T @ np.array([1.0, 0.0, 0.0])
                 forward_u = B @ forward_e
                 q_forward = float(forward_u[0] ** 2 + forward_u[1] ** 2)
@@ -144,7 +144,17 @@ class RoadConstraint:
                 ], dtype=np.float64)
                 H_row = np.zeros(n, dtype=np.float64)
                 H_row[si.att:si.att + 3] = -g @ B @ skew(forward_e)
-                if si.has_imu_angle():
+                if use_extrinsics and si.has_vehicle_rotation():
+                    # R_b_v receives a left rotation correction. H is the
+                    # negative derivative under closed-loop feedback.
+                    J = -g @ B @ C_b_e @ R_b_v.T @ skew(np.array([1.0, 0.0, 0.0]))
+                    index = si.vehicle_rotation
+                    if si.vehicle_rotation_dim == 2:
+                        _, basis = rotation_error_basis(state.vehicle_mounting_residual_rad)
+                        H_row[index:index + 2] = J @ basis
+                    else:
+                        H_row[index:index + 3] = J
+                elif not use_extrinsics and si.has_imu_angle():
                     D = np.column_stack((
                         R_b_v[:, 1], np.array([0.0, 0.0, 1.0]),
                     ))

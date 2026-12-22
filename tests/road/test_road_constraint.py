@@ -151,6 +151,36 @@ def _feedback_perturb(state, block, axis, eps):
     return perturbed
 
 
+def test_so3_vehicle_rotation_heading_uses_actual_feedback_jacobian():
+    geometry = _geometry()
+    state = _state(geometry, imu_angle=(0., 0.), imu_leverarm=(0., 0., 0.))
+    state.vehicle_rotation_b_v = rodrigues(np.array([.17, -.08, .12]))
+    state.vehicle_leverarm_b = np.array([.5, .2, -.1])
+    si = TcStateIndex.from_config({"ins": {"enabled": "tc"},
+                                  "vehicle_extrinsics": {"enabled": True,
+                                      "estimate_rotation": True,
+                                      "estimate_leverarm": True}}, "rtd")
+    measurement = _measurement(geometry, state, mode="centerline")
+    constraint = RoadConstraint(RoadConfig(nis_gate_1d=1e9, nis_gate_2d=1e9))
+    Z, H, _ = constraint.build(_estimator(state, si), measurement).measurement
+    for index, transform, eps in (
+        (si.vehicle_rotation, "rotation", 1e-6),
+        (si.vehicle_translation, "translation", 1e-3),
+    ):
+        for axis in range(3):
+            delta = np.eye(3)[axis] * eps
+            plus, minus = copy.deepcopy(state), copy.deepcopy(state)
+            if transform == "rotation":
+                plus.vehicle_rotation_b_v = rodrigues(delta) @ state.vehicle_rotation_b_v
+                minus.vehicle_rotation_b_v = rodrigues(-delta) @ state.vehicle_rotation_b_v
+            else:
+                plus.vehicle_leverarm_b -= delta
+                minus.vehicle_leverarm_b += delta
+            zp = constraint.build(_estimator(plus, si), measurement).measurement[0]
+            zm = constraint.build(_estimator(minus, si), measurement).measurement[0]
+            np.testing.assert_allclose(H[:, index+axis], -(zp-zm)/(2*eps), atol=1e-5)
+
+
 def test_h_blocks_match_actual_feedback_finite_difference():
     geometry = _geometry()
     state = _state(geometry)

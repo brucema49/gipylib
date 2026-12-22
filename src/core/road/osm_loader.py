@@ -484,6 +484,40 @@ def _build_osm_records(
             for member in relation.members
             if member.member_type == "node" and member.role == "via"
         ]
+        via_ways = [member.ref for member in relation.members
+                    if member.member_type == "way" and member.role == "via"]
+        if from_ways and to_ways and via_ways and not via_nodes_for_relation:
+            # Enumerate connected directed edge sequences through the ordered
+            # via ways. The OSM way may have been split into several edges.
+            def traverse(node, remaining, path, visited):
+                if not remaining:
+                    for way_id in to_ways:
+                        for key in way_edge_ids.get(way_id, ()):
+                            if edge_map[key].source_id == node:
+                                yield (*path, key)
+                    return
+                for key in way_edge_ids.get(remaining[0], ()):
+                    edge = edge_map[key]
+                    if edge.source_id != node or edge.target_id in visited:
+                        continue
+                    next_path = (*path, key)
+                    next_visited = visited | {edge.target_id}
+                    yield from traverse(edge.target_id, remaining[1:], next_path, next_visited)
+                    yield from traverse(edge.target_id, remaining, next_path, next_visited)
+
+            found = set()
+            for way_id in from_ways:
+                for first in way_edge_ids.get(way_id, ()):
+                    edge = edge_map[first]
+                    for path in traverse(edge.target_id, via_ways, (), {edge.source_id, edge.target_id}):
+                        found.add((first, *path))
+            if not found:
+                quality.add("unmapped_via_way_restriction")
+            for path in sorted(found):
+                restrictions.append(TurnRestriction(
+                    relation.relation_id, path[0], edge_map[path[0]].target_id,
+                    path[-1], restriction, tuple(path[1:-1])))
+            continue
         if not from_ways or not to_ways or not via_nodes_for_relation:
             if any(member.role == "via" and member.member_type == "way" for member in relation.members):
                 quality.add("via_way_restriction_unsupported")

@@ -168,6 +168,7 @@ gipylib 采用**单一 YAML 配置文件**驱动整个定位解算流程，涵�
 | `efact_gal` | float | `1.0` | — | Galileo 星座相对权重 | `efact[uGNSS.GAL]` |
 | `err_base` | float | `0.003` | m | 基线误差 sigma | `err[1]` |
 | `err_el` | float | `0.003` | m | 仰角误差 sigma | `err[2]` |
+| `err_snr` | float | `0.0` | m | C/N0 方差系数，phone/phone1515 试验取 `0.002`；进入单差名义方差并随双差协方差传入 GNSS 抗差器 | `err[4]` |
 | `err_satclk` | float | `5e-12` | s | 卫星钟误差 sigma | `err[6]` |
 | `snrmax` | float | `45.0` | dB-Hz | 方差计算最大信噪比 | `snrmax` |
 | `accelh` | float | `3.0` | m/s² | 水平加速度噪声 sigma | `accelh` |

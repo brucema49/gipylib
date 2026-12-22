@@ -11,10 +11,9 @@ from typing import Callable, Literal, Optional
 
 import numpy as np
 
-from src.core.ins.constraints import _build_R_b_v
 from src.core.ins.earth_param import cal_Ce2n, ecef2llh, llh2ecef
 from .road_config import RoadConfig
-from .road_geometry import RoadFrame
+from .road_geometry import RoadFrame, context_vehicle_rotation
 from .road_types import (
     MatchResult, RoadEpochContext, RoadGraph, RoadMeasurement, RoadRow,
 )
@@ -102,7 +101,7 @@ class RoadConstraintManager:
         历元只消费一次，``dt`` 由导航时间给出，因此拆分 IMU 段不会重复
         积分。
         """
-        rotation = _build_R_b_v(*context.imu_angle)
+        rotation = context_vehicle_rotation(context)
         raw_yaw_rate = float(rotation[2] @ context.gyro_rad_s)
         self._yaw_rate_deg_s = (
             math.degrees(raw_yaw_rate) if math.isfinite(raw_yaw_rate) else None
@@ -174,7 +173,7 @@ class RoadConstraintManager:
         speed = float(np.linalg.norm(ned[:2] @ context.vel_e))
         if not math.isfinite(speed):
             raise ValueError("road epoch speed must be finite")
-        rotation = _build_R_b_v(*context.imu_angle)
+        rotation = context_vehicle_rotation(context)
         forward_e = context.C_b_e @ rotation[0]
         moving_forward = (
             not context.is_static

@@ -57,6 +57,29 @@ def test_router_applies_the_total_distance_bound():
     assert RoadRouter(_graph()).transition(_candidate("a", 4.0), _candidate("c", 3.0), 5.0) is None
 
 
+def test_via_way_restriction_uses_prior_edges_across_observations():
+    router = RoadRouter(_graph((TurnRestriction(90, "a", 2, "c",
+                                              "no_straight_on", ("b",)),)))
+    assert router.transition(_candidate("a", 4), _candidate("b", 3), 20) is not None
+    assert router.transition(_candidate("a", 4), _candidate("c", 3), 20) is None
+    assert router.transition(_candidate("b", 3), _candidate("c", 3), 20,
+                             history=("a", "b")) is None
+    assert router.transition(_candidate("b", 3), _candidate("c", 3), 20,
+                             history=("b",)) is not None
+
+
+def test_via_way_only_restriction_blocks_intermediate_exit():
+    from dataclasses import replace
+    graph = _graph((TurnRestriction(91, "a", 2, "c", "only_straight_on", ("b",)),))
+    edges = dict(graph.edges)
+    edges["exit"] = RoadEdge("exit", (13,), 3, 5, ((.0002, 0.), (.0002, .0001)), 5., 8., {})
+    graph = replace(graph, edges=edges, outgoing_ids={**graph.outgoing_ids, 3: ("c", "exit")})
+    router = RoadRouter(graph)
+    assert router.transition(_candidate("b", 2), _candidate("exit", 2), 20, history=("a", "b")) is None
+    assert router.transition(_candidate("b", 2), _candidate("c", 2), 20, history=("a", "b")) is not None
+    assert router.transition(_candidate("b", 2), _candidate("exit", 2), 20) is not None
+
+
 def test_router_accepts_reverse_tolerance_keyword_without_breaking_old_call():
     candidate_a = _candidate("a", 5.0)
     candidate_back = _candidate("a", 3.0)

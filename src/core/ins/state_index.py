@@ -36,6 +36,7 @@ class StateIndex:
 
     # 总维数
     dim: int = 15
+    vehicle_extrinsics_enabled: bool = False
 
     @classmethod
     def from_config(cls, config: dict) -> "StateIndex":
@@ -70,6 +71,7 @@ class StateIndex:
         # 车辆安装外参块: 仅在显式启用 vehicle_extrinsics 时分配。
         # 位于 INS 可选块之后、GNSS 钟差/模糊度之前。
         ext_cfg = config.get("vehicle_extrinsics", {}) if config else {}
+        si.vehicle_extrinsics_enabled = bool(ext_cfg.get("enabled", False))
         si.vehicle_rotation_model = str(
             ext_cfg.get("rotation_model", "so3")).strip().lower()
         if si.vehicle_rotation_model not in {"so3", "pitch_yaw"}:

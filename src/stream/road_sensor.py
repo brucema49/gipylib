@@ -10,6 +10,7 @@ import numpy as np
 
 from src.core.data_types import ImuMeasurement, SensorData
 from src.core.road.road_manager import RoadConstraintManager
+from src.core.road.road_geometry import uses_vehicle_extrinsics, vehicle_geometry
 from src.core.road.road_types import RoadEpochContext, RoadMeasurement, RoadRow
 
 
@@ -50,11 +51,15 @@ class RoadObservationGenerator:
         # 仅截取所需的 6 或 9 维子块，保留位置、姿态和杆臂间的互协方差。
         si = estimator.si
         offsets = [si.pos, si.att]
-        if si.has_imu_leverarm():
+        use_extrinsics = uses_vehicle_extrinsics(si)
+        if use_extrinsics and si.has_vehicle_translation():
+            offsets.append(si.vehicle_translation)
+        elif not use_extrinsics and si.has_imu_leverarm():
             offsets.append(si.imu_leverarm)
         indices = [i for start in offsets for i in range(start, start + 3)]
         covariance = estimator.P[np.ix_(indices, indices)]
         covariance.setflags(write=False)
+        rotation, leverarm = vehicle_geometry(state, si)
         return self.generate(RoadEpochContext(
             generation=self._generation,
             timestamp=float(state.timestamp),
@@ -62,12 +67,13 @@ class RoadObservationGenerator:
             vel_e=_snapshot(state.vel_e),
             C_b_e=_snapshot(state.C_b_e),
             imu_angle=_snapshot(state.imu_angle),
-            imu_leverarm=_snapshot(state.imu_leverarm),
+            imu_leverarm=_snapshot(leverarm),
             covariance=covariance,
             gyro_rad_s=_snapshot((imu.rate_view().gyro - state.gyro_bias) / (1 + state.gyro_scale)),
             is_static=is_static,
             meas_count=meas_count,
             last_gnss_update_time=last_gnss_update_time,
+            vehicle_rotation_b_v=_snapshot(rotation) if use_extrinsics else None,
         ))
 
     def commit(

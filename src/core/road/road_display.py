@@ -24,7 +24,7 @@ from .road_diagnostics import (
     _append_jsonl, _close_jsonl, _diagnostics_enabled, _open_jsonl,
     _same_output_path, _validate_output_paths,
 )
-from .road_geometry import RoadFrame, project_polyline
+from .road_geometry import RoadFrame, project_polyline, uses_vehicle_extrinsics, vehicle_geometry
 from .road_matcher import RoadMatchProvider
 from .road_types import RoadEpochContext
 
@@ -352,9 +352,11 @@ class RoadDisplayMatcher:
             pos = int(getattr(si, "pos", 0))
             att = int(getattr(si, "att", 6))
             indices = list(range(pos, pos + 3)) + list(range(att, att + 3))
-            has_leverarm = bool(getattr(si, "has_imu_leverarm", lambda: False)())
+            use_extrinsics = uses_vehicle_extrinsics(si)
+            has_leverarm = bool(getattr(si, "has_vehicle_translation" if use_extrinsics
+                                        else "has_imu_leverarm", lambda: False)())
             if has_leverarm:
-                leverarm = int(getattr(si, "imu_leverarm"))
+                leverarm = int(getattr(si, "vehicle_translation" if use_extrinsics else "imu_leverarm"))
                 indices.extend(range(leverarm, leverarm + 3))
             if not indices or max(indices) >= covariance.shape[0] or min(indices) < 0:
                 return None
@@ -389,6 +391,11 @@ class RoadDisplayMatcher:
             leverarm = np.zeros(3, dtype=np.float64)
         else:
             leverarm = leverarm[:3].copy()
+        vehicle_rotation = None
+        if uses_vehicle_extrinsics(si):
+            vehicle_rotation, leverarm = vehicle_geometry(state, si)
+            vehicle_rotation = vehicle_rotation.copy()
+            leverarm = leverarm.copy()
         gyro = None
         for name in ("gyro_rad_s", "gyro_rate", "angular_rate"):
             value = getattr(state, name, None)
@@ -421,6 +428,7 @@ class RoadDisplayMatcher:
             is_static=speed < float(getattr(self.config, "min_speed_mps", 0.0)),
             meas_count=int(getattr(state, "meas_count", 0) or 0),
             last_gnss_update_time=timestamp if gnss_updated else None,
+            vehicle_rotation_b_v=vehicle_rotation,
         )
 
     @staticmethod

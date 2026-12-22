@@ -191,7 +191,8 @@ class RoadCache:
                         from_edge TEXT NOT NULL,
                         via_node INTEGER NOT NULL,
                         to_edge TEXT NOT NULL,
-                        restriction TEXT NOT NULL
+                        restriction TEXT NOT NULL,
+                        via_edges_json TEXT NOT NULL
                     );
                     CREATE TABLE outgoing (
                         node_id INTEGER NOT NULL,
@@ -256,8 +257,8 @@ class RoadCache:
                 connection.executemany(
                     """
                     INSERT INTO turn_restrictions(
-                        relation_id, from_edge, via_node, to_edge, restriction
-                    ) VALUES (?, ?, ?, ?, ?)
+                        relation_id, from_edge, via_node, to_edge, restriction, via_edges_json
+                    ) VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     (
                         (
@@ -266,6 +267,7 @@ class RoadCache:
                             restriction.via_node,
                             restriction.to_edge,
                             restriction.restriction,
+                            json.dumps(restriction.via_edges),
                         )
                         for restriction in graph.restrictions
                     ),
@@ -367,10 +369,10 @@ class RoadCache:
                     via_node=int(row["via_node"]),
                     to_edge=str(row["to_edge"]),
                     restriction=str(row["restriction"]),
+                    via_edges=tuple(json.loads(row["via_edges_json"])) if "via_edges_json" in row.keys() else (),
                 )
                 for row in connection.execute(
-                    "SELECT relation_id, from_edge, via_node, to_edge, restriction "
-                    "FROM turn_restrictions"
+                    "SELECT * FROM turn_restrictions"
                 )
             )
             outgoing_ids = {}
@@ -405,6 +407,8 @@ class RoadCache:
                         "graph_metadata",
                     }
                 }
+            if "via_way_restriction_unsupported" in graph_metadata.get("quality_flags", "").split(","):
+                raise ValueError("cached graph omitted via-way restrictions; reload the source OSM map")
         return RoadGraph(
             snapshot_id=snapshot_id,
             bbox=bbox,
