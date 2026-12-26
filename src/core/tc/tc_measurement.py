@@ -1899,6 +1899,15 @@ class RtdTcMeas(_DdBase):
                 H = np.vstack((H, Hd))
                 R = np.block([[R, np.zeros((n0, len(vd)))],
                               [np.zeros((len(vd), n0)), Rd]])
-                info.update(idop)
+                code_observations = list(info.get("observations", ()))
+                doppler_observations = list(
+                    idop.get("observations", ()))
+                info.update({key: value for key, value in idop.items()
+                             if key != "observations"})
+                # v/H/R preserve the builder's existing code-then-Doppler
+                # order; row metadata must use that same order so method-7
+                # grouping and the innovation monitor see every row.
+                info["observations"] = (code_observations
+                                         + doppler_observations)
         self._trace_finish(trace_context, v, H, nav, si, R=R, P=None)
         return v, H, R, info

@@ -416,13 +416,10 @@ def test_lc_timestamp_tracks_successful_gnss_update_not_rejected_measurement_or_
     estimator = MeasurementEstimator()
     integration = LcIntegration.__new__(LcIntegration)
     integration.est = estimator
-    integration._position_diff_velocity_update = False
-    integration._pos_diff_vel_std = 0.5
-    integration._prev_gnss_pos = None
-    integration._prev_gnss_ts = None
-    integration._prev_gnss_sow = None
+    integration._use_gnss_velocity_update = False
     integration.last_gnss_update_time = None
     integration._meas_count = 0
+    integration._gnss_health_window_s = 2.0
     integration.last_qins = 2
 
     integration._apply_gnss_update(make_solution(T0))
@@ -494,7 +491,8 @@ def test_lc_stream_initialization_records_input_gnss_epoch(monkeypatch):
     assert stream.last_gnss_update_time == T0 + 1.0
 
 
-def test_tc_integration_successful_fallback_records_source_epoch():
+def test_tc_integration_insufficient_satellites_skips_without_fallback():
+    """卫星数不足时不得由 SPP fallback 变相更新, 也不刷新更新时间。"""
     class Builder:
         _measurement_trace = None
 
@@ -505,22 +503,41 @@ def test_tc_integration_successful_fallback_records_source_epoch():
     integration.last_gnss_update_time = None
     integration._init_propagation_trace_active = False
     integration._est = SimpleNamespace(
-        si=object(), state=object(),
+        si=SimpleNamespace(has_ambiguity=lambda: False),
+        state=SimpleNamespace(pos_e=np.zeros(3), vel_e=np.zeros(3)),
+        P=np.eye(15), x=np.zeros(15),
         reset_clk_variance=lambda: None,
         effective_x=lambda: np.zeros(15),
+        snapshot_update_state=lambda: {},
+        tc_meas_update=lambda *a, **k: None,
+        last_tc_update_v=None, last_tc_update_H=None,
+        last_tc_update_R=None, last_tc_update_info=None,
+        last_meas_update_diag=None,
     )
     integration._degrade = SimpleNamespace(current_mode="rtd")
     integration._prev_obs_t = None
     integration._meas_builder = Builder()
+    integration._measurement_trace_sink = None
+    integration._cfg = {"tc": {"satellite_retry_enable": False}}
+    integration._ambiguity = SimpleNamespace(reset=lambda: None)
+    integration._amb_fixed = False
+    integration._min_obs_satellites = 4
     integration._spp_fallback_enabled = True
-    integration._spp_fallback_update = lambda *args: True
-    integration._emit_final_measurement_trace = lambda *args, **kwargs: None
+    fallback_calls = []
+    integration._spp_fallback_update = lambda *args: fallback_calls.append(args) or True
+    events = []
+    integration._on_meas_failure = lambda *a, **k: None
+    integration._record_gnss_event = lambda *a, **kw: events.append(kw)
+    integration._emit_final_measurement_trace = lambda *a, **k: None
 
     integration._trigger_meas(
         make_imu(T0), make_obs(T0 + 0.25),
         SimpleNamespace(sat=[]), object(), T0 + 0.25)
 
-    assert integration.last_gnss_update_time == T0 + 0.25
+    assert fallback_calls == []
+    assert integration.last_gnss_update_time is None
+    assert events and events[0]["reason"] == "insufficient_observation_satellites"
+    assert events[0]["n_sat"] == 0
 
 
 def test_tc_stream_initialization_records_successful_gnss_epoch():

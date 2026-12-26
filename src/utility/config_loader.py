@@ -47,18 +47,47 @@ INS_LC_ONLY_KEYS = frozenset({
     "vel_psd",
     # GNSS PVT 观测噪声与缩放
     "gnss_vel_std",
+    "gnss_vel_max_sd",
+    "gnss_vel_max_norm_mps",
     "gnss_sd_scale",
     "gnss_sd_axis_scale",
     "gnss_time_sync_noise_s",
+    "gnss_time_sync_max_speed_mps",
     "use_reported_gnss_sd",
     "vertical_sigma_factor",
-    # 位置差分速度观测
+    # 位置 R 前端 sd 下限 / 可信上限 / SPD 守卫
+    "gnss_pos_sd_floor_q1_m",
+    "gnss_pos_sd_floor_q2_m",
+    "gnss_pos_sd_floor_other_m",
+    "gnss_pos_max_front_sd_m",
+    "gnss_pos_pd_min_eig",
+    # NIS 门限与位置 recovery
+    "nis_gate_enable",
+    "nis_gate_threshold",
+    "nis_warmup_updates",
+    "nis_recovery_gap_s",
+    "nis_recovery_consecutive_rejects",
+    "nis_recovery_updates",
+    "nis_recovery_prior_sigma_m",
+    "gnss_pos_recovery_max_sd_m",
+    # 已永久禁用的历元间位置差分速度观测: 配置保留以兼容历史 YAML,
+    # 加载时接受但忽略 (一次性 warning), 不产生任何行为; 仍属 LC 专属,
+    # 出现在 TC 段/共用 ins 段仍按跨模式误用拒绝。
     "pos_diff_vel_std",
     "position_diff_velocity_update",
+    # 是否启用 GNSS 速度量测更新（False = 仅位置量测，速度仅由 IMU 传播）
+    "use_gnss_velocity_update",
     # 位置创新拒绝 (LC 观测级粗差剔除, lc_estimator.py:81-82)
     "innov_reject_threshold",
     "innov_reject_warmup",
 })
+
+# 已废弃但保留兼容读取的位置差分速度键: 出现时 warning 一次, 不报错。
+_LEGACY_DIFF_VEL_KEYS = frozenset({
+    "pos_diff_vel_std",
+    "position_diff_velocity_update",
+})
+_warned_legacy_diff_keys: set = set()
 
 # 已废弃的死键: 仓库内无任何消费点 (历史上属于 LC 语义)。出现即报错,
 # 避免误以为仍在生效; 消费它们的代码如恢复, 应同时从本清单移除。
@@ -384,6 +413,13 @@ def _merge_mode_specific_ins(cfg: dict, ins_enabled: str) -> None:
             )
         if section == active_section:
             cfg["ins"].update(block)
+            legacy_present = _LEGACY_DIFF_VEL_KEYS.intersection(block)
+            for legacy_key in sorted(legacy_present):
+                if legacy_key not in _warned_legacy_diff_keys:
+                    _warned_legacy_diff_keys.add(legacy_key)
+                    logging.getLogger(__name__).warning(
+                        "ins.%s 已永久禁用历元间位置差分速度量测, 该配置键被"
+                        "接受但忽略, 不产生任何行为", legacy_key)
 
     if forbidden_in_common:
         stray = sorted(forbidden_in_common.intersection(cfg["ins"]))

@@ -21,9 +21,7 @@ NHC/ZUPT/ZARU/里程计 由 IMU 触发 (decimation), 不依赖 GNSS。
 因此里程计频率不需要等于 IMU 频率。
 """
 import collections
-import dataclasses
 import logging
-import math
 from typing import Optional
 
 import numpy as np
@@ -79,14 +77,18 @@ class LcIntegration:
         self.imupre: Optional[ImuMeasurement] = None
         self.imucur: Optional[ImuMeasurement] = None
         self.pending_gnss: collections.deque = collections.deque()
-        # 位置差分速度: 当 GNSS 无速度输出 (如 RTK) 时, 用相邻位置差分计算速度
-        # vel = (pos_cur - pos_prev) / dt, vel_sd = sqrt(2) * pos_sigma / dt
-        self._prev_gnss_pos: Optional[np.ndarray] = None
-        self._prev_gnss_ts: Optional[float] = None
-        self._prev_gnss_sow: Optional[float] = None
-        self._pos_diff_vel_std = float(ins_cfg.get("pos_diff_vel_std", 0.5))
-        self._position_diff_velocity_update = bool(
-            ins_cfg.get("position_diff_velocity_update", True))
+        # 历元间位置差分速度量测已**永久禁用**：组合导航阶段不再用相邻位置
+        # 差分构造速度观测，RTK/RTD 在速度缺测或 vel_sd 超阈时直接跳过速度
+        # 量测（由 LcEstimator 防御层健康门把关），不做差分回退。
+        # 旧配置键 ``position_diff_velocity_update`` / ``pos_diff_vel_std``
+        # 仅为兼容历史 YAML 被接受、解析但不产生任何行为（见 config_loader）。
+        self._position_diff_velocity_update = False
+        self._pos_diff_vel_std = 0.5
+        # GNSS 速度量测更新开关：默认 True = 仅在估计器健康门放行时使用前端
+        # 非差分速度（多普勒/relpos 速度状态）；False 时整段速度量测跳过，
+        # 仅做位置更新 + feedback，速度仅靠 IMU 传播。
+        self._use_gnss_velocity_update = bool(
+            ins_cfg.get("use_gnss_velocity_update", True))
         # Qins 跟踪 (与 ignav outins 一致):
         #   2 = mech + propagate (time_update only)
         #   3 = LC update (GNSS meas_update 或约束触发)
@@ -207,12 +209,14 @@ class LcIntegration:
                 self.motion.push_imu(interp)
                 self._apply_constraints(interp)
 
-                # 触发 GNSS 量测更新 + 反馈
-                self._apply_gnss_update(gnss)
-                self._emit_output(3)
-                self.last_qins = 2
-                self.pending_gnss.popleft()
-                cur = interp  # 后续 GNSS 从 interp 时刻继续
+            # both interpolated epochs and exact left endpoints consume this
+            # GNSS once; keeping these operations outside the interpolation
+            # branch prevents an exact timestamp from pinning the queue head.
+            self._apply_gnss_update(gnss)
+            self._emit_output(3)
+            self.last_qins = 2
+            self.pending_gnss.popleft()
+            cur = interp  # 后续 GNSS 从 interp 时刻继续
 
         # 2. 推进当前 IMU (dt = imu.t - cur.t)
         self.imupre = cur
@@ -396,50 +400,18 @@ class LcIntegration:
     def _apply_gnss_update(self, gnss: GnssSolution) -> None:
         """应用 GNSS 位置/速度量测更新 + 反馈。
 
-        当 GNSS 无速度输出 (如 RTK) 时, 用位置差分计算速度:
-          vel = (pos_cur - pos_prev) / dt
-        位置差分速度噪声: sqrt(2) * pos_sigma / dt, 不小于 pos_diff_vel_std。
+        位置量测无条件进入估计器；速度量测只转发前端自带的非差分速度
+        （多普勒测速 / relpos 速度状态），健康门在 ``LcEstimator`` 内执行：
+        速度缺测、vel_sd 非有限/非正/超阈或速度模异常时直接跳过，不写
+        innovation/attempt/日志。**不再**用相邻历元位置差分构造速度回退。
         """
         previous_update = getattr(self.est, "last_meas_update_diag", None)
         self.est.meas_update_pos(gnss)
 
-        # 速度量测更新: 优先使用 GNSS 速度, 但 RTK 的 vel_sd 可能极大 (20+ m/s)
-        # 导致 K≈0。当 vel_sd 过大时, 用位置差分速度替代 (sigma 更可靠)。
-        vel_for_update = gnss.velocity
-        vel_sd_for_update = gnss.vel_sd
-        use_pos_diff = False
-        if vel_for_update is not None and vel_sd_for_update is not None:
-            max_sd = float(np.max(vel_sd_for_update))
-            if max_sd > 2.0:  # RTK vel_sd 不可靠, 用位置差分替代
-                use_pos_diff = True
-
-        if (self._position_diff_velocity_update
-                and (vel_for_update is None or use_pos_diff)
-                and self._prev_gnss_pos is not None):
-            if (gnss.source_sow is not None
-                    and self._prev_gnss_sow is not None):
-                dt = gnss.source_sow - self._prev_gnss_sow
-            else:
-                dt = gnss.timestamp - self._prev_gnss_ts
-            if dt > 0.5:  # 仅在合理时间间隔内计算 (避免 GNSS 中断后差分)
-                vel_diff = (gnss.position - self._prev_gnss_pos) / dt
-                vel_for_update = vel_diff
-                # 位置差分速度 sigma (per-axis): sqrt(2) * pos_sd[i] / dt
-                if gnss.sd is not None:
-                    pos_sd = gnss.sd
-                else:
-                    pos_sd = np.full(3, 1.0)
-                vel_sd_arr = np.maximum(
-                    math.sqrt(2) * pos_sd / dt,
-                    self._pos_diff_vel_std)
-                vel_sd_for_update = vel_sd_arr
-
-        if vel_for_update is not None:
-            # 构造带速度的 GnssSolution 副本 (避免修改原对象)
-            gnss_with_vel = dataclasses.replace(gnss)
-            gnss_with_vel.velocity = vel_for_update
-            gnss_with_vel.vel_sd = vel_sd_for_update
-            self.est.meas_update_vel(gnss_with_vel)
+        # 速度量测更新: 直接转发前端原始速度, 不复制/改写 dataclass; 估计器
+        # 防御层负责健康门, 不健康时安静返回, 不产生 velocity innovation 行。
+        if getattr(self, "_use_gnss_velocity_update", True):
+            self.est.meas_update_vel(gnss)
 
         self.est.feedback()
         has_update_diag = hasattr(self.est, "last_meas_update_diag")
@@ -458,11 +430,6 @@ class LcIntegration:
                 setter(self.last_gnss_update_time)
         self.last_qins = 3  # LC 量测更新完成
         self._meas_count += 1  # NHC warmup: 计数 GNSS 量测更新
-
-        # 缓存当前 GNSS 位置供下次位置差分
-        self._prev_gnss_pos = gnss.position.copy()
-        self._prev_gnss_ts = gnss.timestamp
-        self._prev_gnss_sow = gnss.source_sow
 
     def _apply_constraints(self, imu: ImuMeasurement) -> None:
         """NHC/ZUPT/ZARU 约束更新 (per-IMU, decimation, 互斥)。

@@ -101,17 +101,26 @@ class LcEstimator:
         self._innovation_attempt = 0
 
         ins_cfg = config.get("ins", {})
-        self._gnss_pos_std = {
-            1: 0.3,    # SOLQ_FIX (RTK fix): RTK 平面精度~0.3m, 增大给 EKF 惯性平滑偶发跳变
-            2: 0.3,    # SOLQ_FLOAT (RTK float): RTK FLOAT 平面精度~0.22m, sigma=0.3 给 EKF 适当惯性
-            4: 1.0,    # SOLQ_DGPS
-            5: 1.0,    # SOLQ_SINGLE (SPP): SPP 平面精度~0.8m, sigma=1.0 信任平面 GNSS
-            0: 1.0,    # SOLQ_NONE (fallback)
-        }
-        # RTK (Q=1/2) 不使用 rtklib 报的 sd (偏大保守, FLOAT sd 可达 2-9m, 实际精度 0.22m);
-        # SPP (Q=5) sd 较可靠, 用 max(base_sigma, sd)。
-        self._use_gnss_sd_qualities = {4, 5}  # DGPS / SPP 使用 max(sigma, sd)
-        self._use_reported_gnss_sd = bool(ins_cfg.get("use_reported_gnss_sd", False))
+        # 位置量测噪声下限 (1σ, m)：按解算质量分级的 floor。前端 sd/cov 有效时
+        # 取 max(前端精度, floor)；前端不可信（非有限/非正/超最大限）时，
+        # Q1/Q2/Q4 直接拒绝本次位置量测，Q5 可回退对角先验。
+        self._pos_sd_floor_q1 = float(ins_cfg.get("gnss_pos_sd_floor_q1_m", 0.10))
+        self._pos_sd_floor_q2 = float(ins_cfg.get("gnss_pos_sd_floor_q2_m", 0.30))
+        self._pos_sd_floor_other = float(ins_cfg.get("gnss_pos_sd_floor_other_m", 1.0))
+        for floor_value in (self._pos_sd_floor_q1, self._pos_sd_floor_q2,
+                            self._pos_sd_floor_other):
+            if not np.isfinite(floor_value) or floor_value <= 0.0:
+                raise ValueError("ins.gnss_pos_sd_floor_*_m must be positive and finite")
+        # 前端位置 sd 超过该限 (m) 视为不可信；Q1/Q2/Q4 拒绝, Q5 回退对角。
+        self._gnss_pos_max_front_sd_m = float(
+            ins_cfg.get("gnss_pos_max_front_sd_m", 100.0))
+        if self._gnss_pos_max_front_sd_m <= 0.0:
+            raise ValueError("ins.gnss_pos_max_front_sd_m must be positive")
+        # 位置 R 的最小可接受特征值 (SPD 守卫)。
+        self._gnss_pos_pd_min_eig = float(
+            ins_cfg.get("gnss_pos_pd_min_eig", 1e-9))
+        if self._gnss_pos_pd_min_eig <= 0.0:
+            raise ValueError("ins.gnss_pos_pd_min_eig must be positive")
         self._gnss_sd_scale = float(ins_cfg.get("gnss_sd_scale", 1.0))
         if self._gnss_sd_scale <= 0.0:
             raise ValueError("ins.gnss_sd_scale must be positive")
@@ -125,7 +134,52 @@ class LcEstimator:
         # RTK 高程精度好(~0.3m), 不需放大。因子作用于 NED 的 Down 分量
         self._vertical_sigma_factor = float(ins_cfg.get("vertical_sigma_factor", 1.0))
         self._gnss_time_sync_noise_s = float(ins_cfg.get("gnss_time_sync_noise_s", 0.005))
-        self._gnss_vel_std = ins_cfg.get("gnss_vel_std", 0.5)
+        # time-sync 等效速度上限 (m/s)：坏状态速度 (如失控 1e5 m/s) 不得经
+        # (speed*dt_offset)²/3 把 R 撑到 1e5 m²；仅有限速度参与该项。
+        self._gnss_time_sync_max_speed_mps = float(
+            ins_cfg.get("gnss_time_sync_max_speed_mps", 50.0))
+        if self._gnss_time_sync_max_speed_mps < 0.0:
+            raise ValueError("ins.gnss_time_sync_max_speed_mps must be nonnegative")
+        # 速度量测噪声下限 (1σ, m/s) 与健康门限。
+        self._gnss_vel_std = float(ins_cfg.get("gnss_vel_std", 0.5))
+        if self._gnss_vel_std <= 0.0:
+            raise ValueError("ins.gnss_vel_std must be positive")
+        self._gnss_vel_max_sd = float(ins_cfg.get("gnss_vel_max_sd", 2.0))
+        if self._gnss_vel_max_sd <= 0.0:
+            raise ValueError("ins.gnss_vel_max_sd must be positive")
+        self._gnss_vel_max_norm_mps = float(
+            ins_cfg.get("gnss_vel_max_norm_mps", 100.0))
+        if self._gnss_vel_max_norm_mps <= 0.0:
+            raise ValueError("ins.gnss_vel_max_norm_mps must be positive")
+        # 速度量测更新防御性开关（与 lc_integration 同名）：默认 True=使用前端
+        # 非差分速度；False 时 meas_update_vel 直接 return，不写 innovation/日志。
+        self._use_gnss_velocity_update = bool(
+            ins_cfg.get("use_gnss_velocity_update", True))
+        # 兼容保留键：新位置 R 逻辑始终采用前端 sd/cov，不再按质量屏蔽前端；
+        # 该键仅读取以兼容历史 YAML，不再改变行为。
+        self._use_reported_gnss_sd = bool(
+            ins_cfg.get("use_reported_gnss_sd", False))
+        # NIS 门限与位置恢复（recovery）参数。
+        self._nis_gate_enable = bool(ins_cfg.get("nis_gate_enable", True))
+        self._nis_gate_threshold = float(
+            ins_cfg.get("nis_gate_threshold", 16.27))  # χ²(3) 99.9%
+        if self._nis_gate_threshold <= 0.0:
+            raise ValueError("ins.nis_gate_threshold must be positive")
+        self._nis_warmup_updates = int(ins_cfg.get("nis_warmup_updates", 10))
+        self._nis_recovery_gap_s = float(
+            ins_cfg.get("nis_recovery_gap_s", 5.0))
+        self._nis_recovery_consecutive_rejects = int(
+            ins_cfg.get("nis_recovery_consecutive_rejects", 3))
+        self._nis_recovery_updates = int(
+            ins_cfg.get("nis_recovery_updates", 3))
+        self._nis_recovery_prior_sigma_m = float(
+            ins_cfg.get("nis_recovery_prior_sigma_m", 30.0))
+        if self._nis_recovery_prior_sigma_m <= 0.0:
+            raise ValueError("ins.nis_recovery_prior_sigma_m must be positive")
+        self._gnss_pos_recovery_max_sd_m = float(
+            ins_cfg.get("gnss_pos_recovery_max_sd_m", 10.0))
+        if self._gnss_pos_recovery_max_sd_m <= 0.0:
+            raise ValueError("ins.gnss_pos_recovery_max_sd_m must be positive")
         # GREAT closes the INS error state at the same GNSS epoch.  Temporal
         # allocation of a position feedback is therefore deliberately not a
         # supported estimator mode: accepting a fraction would change the
@@ -137,9 +191,11 @@ class LcEstimator:
         self._innov_reject_threshold = float(ins_cfg.get("innov_reject_threshold", 0.0))
         self._innov_reject_warmup = int(ins_cfg.get("innov_reject_warmup", 100))
         self._gnss_update_count = 0
-        # 历史 GNSS 位置 (用于位置差分计算速度, 当 GNSS 无速度输出时)
-        self._prev_gnss_pos: Optional[np.ndarray] = None
-        self._prev_gnss_ts: Optional[float] = None
+        # 位置更新 NIS 门限 / recovery 状态跟踪。
+        self._pos_accept_count = 0
+        self._pos_consecutive_rejects = 0
+        self._last_pos_accept_ts: Optional[float] = None
+        self._recovery_updates_remaining = 0
 
     @property
     def state(self) -> InsState:
@@ -231,8 +287,10 @@ class LcEstimator:
           lever_arm: -C_b_e (jacobian: H[ila,pos]=-Cbe)
           time_sync: C_b_e @ skew(w_b_ib) @ lever + v_e (jacobian_p_dt)
 
-        当位置创新范数超过 innov_reject_threshold 时跳过量测更新,
-        防止 INS 跟随 GNSS 系统偏差; 速度更新不受影响。
+        流程: 构造 Z/H -> 前端 sd/cov 构造 R0 (无效则记录 attempt 后拒绝) ->
+        鲁棒 R 调整 -> S  SPD 守卫 -> NIS 门限 (warmup 内/恢复窗口内放行) ->
+        Joseph 更新。坏创新在可信健康 GNSS 上可触发位置块 recovery 重置,
+        只放大/解耦位置块协方差, 不修改速度状态与速度协方差。
         """
         state = self.ins_update.state
         si = self.si
@@ -253,6 +311,7 @@ class LcEstimator:
                     innov_norm, self._innov_reject_threshold,
                     self._gnss_update_count, gnss.quality, gnss.num_sv
                 )
+                self._reject_pos_update(None, "innov_norm_threshold", gnss.timestamp)
                 return
 
         H = np.zeros((3, si.dim), dtype=np.float64)
@@ -272,19 +331,126 @@ class LcEstimator:
             dt1 = state.C_b_e @ skew(self.ins_update.w_b_ib) @ lever + state.vel_e
             H[:, si.time_sync] = dt1
 
-        R0 = self._build_pos_R(gnss)
+        R0, r_reason = self._build_pos_R(gnss)
         innovation = Z - H @ self.x
         attempt_id = self._observe_gnss_innovation(
             innovation, H, R0, "position", gnss.timestamp)
+
+        if r_reason is not None:
+            self._reject_pos_update(attempt_id, r_reason, gnss.timestamp)
+            return
+
         R = self._adjust_gnss_R(
             innovation, H, R0, "position", gnss.timestamp)
         if R is None:
-            self._finalize_innovation(attempt_id, False)
+            self._reject_pos_update(attempt_id, "robust_rejected", gnss.timestamp)
             return
+
+        S = self.innovation_covariance(H, R)
+        if not self._is_spd(S):
+            self._reject_pos_update(
+                attempt_id, "non_positive_definite_S", gnss.timestamp)
+            return
+
+        nis = float(innovation @ np.linalg.solve(S, innovation))
+        in_recovery = self._recovery_updates_remaining > 0
+        # 仅窗口内且满足可信条件的 GNSS 才免 NIS 门限; 窗口内不可信历元仍走
+        # 正常门限/拒绝, 且不消耗恢复次数。
+        recovery_bypass = in_recovery and self._pos_recovery_eligible(gnss, R)
+        gate_open = self._pos_accept_count >= self._nis_warmup_updates
+        gate_tripped = (self._nis_gate_enable and gate_open and not recovery_bypass
+                        and nis > self._nis_gate_threshold)
+        recovery_due = (
+            self._last_pos_accept_ts is None
+            or gnss.timestamp - self._last_pos_accept_ts
+            > self._nis_recovery_gap_s
+            or self._pos_consecutive_rejects
+            >= self._nis_recovery_consecutive_rejects)
+
+        if gate_tripped and self._pos_recovery_eligible(gnss, R) and recovery_due:
+            # 可信健康 GNSS 上的坏创新: 位置块协方差重置后再更新, 跳过本次
+            # NIS 门限; 速度状态/速度协方差不动。
+            self._apply_position_recovery_reset()
+            self._recovery_updates_remaining = self._nis_recovery_updates
+            accepted = self.joseph_update(
+                Z, H, R, update_kind="position",
+                update_timestamp=gnss.timestamp)
+            if accepted:
+                self._register_pos_accepted(gnss.timestamp)
+                self._finalize_innovation(
+                    attempt_id, True, "recovery_position_reset")
+            else:
+                self._reject_pos_update(
+                    attempt_id, self._joseph_reject_reason(), gnss.timestamp)
+            return
+
+        if gate_tripped:
+            self._reject_pos_update(attempt_id, "nis_gate", gnss.timestamp)
+            return
+
         accepted = self.joseph_update(
             Z, H, R, update_kind="position",
             update_timestamp=gnss.timestamp)
-        self._finalize_innovation(attempt_id, accepted)
+        if accepted:
+            reason = "recovery_position_reset" if recovery_bypass else ""
+            self._register_pos_accepted(gnss.timestamp)
+            self._finalize_innovation(attempt_id, True, reason)
+            if recovery_bypass:
+                self._recovery_updates_remaining -= 1
+        else:
+            self._reject_pos_update(
+                attempt_id, self._joseph_reject_reason(), gnss.timestamp)
+
+    def _pos_recovery_eligible(self, gnss: GnssSolution, R: np.ndarray) -> bool:
+        """判断坏创新历元是否满足位置 recovery 的可信 GNSS 条件。"""
+        if gnss.quality not in (1, 2):
+            return False
+        R_arr = np.asarray(R, dtype=np.float64)
+        if R_arr.shape != (3, 3) or not np.all(np.isfinite(R_arr)):
+            return False
+        if not self._is_spd(R_arr):
+            return False
+        sd_diag = np.sqrt(np.maximum(np.diag(R_arr), 0.0))
+        return bool(np.max(sd_diag) <= self._gnss_pos_recovery_max_sd_m)
+
+    def _apply_position_recovery_reset(self) -> None:
+        """位置块协方差先验放大 + 位置与其余状态交叉协方差清零。
+
+        只动位置块 (pos 3 维) 与其交叉项; 速度状态、速度协方差及其余
+        参数块一律保持原值, 避免 recovery 把惯性速度链路一并清零。
+        """
+        si = self.si
+        pos_sl = slice(si.pos, si.pos + 3)
+        prior_var = self._nis_recovery_prior_sigma_m ** 2
+        pos_diag = np.maximum(np.diag(self.P[pos_sl, pos_sl]), prior_var)
+        self.P[pos_sl, :] = 0.0
+        self.P[:, pos_sl] = 0.0
+        self.P[pos_sl, pos_sl] = np.diag(pos_diag)
+
+    def _register_pos_accepted(self, timestamp: float) -> None:
+        """记录一次被接受的位置更新, 重置连续拒绝计数与时间戳。"""
+        self._pos_accept_count += 1
+        self._pos_consecutive_rejects = 0
+        self._last_pos_accept_ts = float(timestamp)
+
+    def _joseph_reject_reason(self) -> str:
+        """Joseph 拒绝时的落盘原因: 优先用守卫记录的具体原因, 兜底 joseph_rejected。"""
+        rej = self.last_update_rejection
+        if isinstance(rej, dict) and rej.get("reason"):
+            return str(rej["reason"])
+        return "joseph_rejected"
+
+    def _reject_pos_update(self, attempt_id, reason: str,
+                           timestamp: float) -> None:
+        """记录一次位置更新拒绝: 连续拒绝计数 + 诊断原因 + monitor 收尾。"""
+        self._pos_consecutive_rejects += 1
+        self.last_update_rejection = {
+            "reason": str(reason),
+            "kind": "position",
+            "timestamp": (float(timestamp)
+                          if timestamp is not None else None),
+        }
+        self._finalize_innovation(attempt_id, False, str(reason))
 
     def _adjust_gnss_R(self, innovation, H, R, kind, timestamp):
         """按鲁棒估计器调整 GNSS 位置/速度量测噪声 R。
@@ -323,52 +489,186 @@ class LcEstimator:
         )
         return attempt_id
 
-    def _finalize_innovation(self, attempt_id, accepted):
-        """结束一次创新监控记录并标记接受/拒绝状态。"""
+    def _finalize_innovation(self, attempt_id, accepted,
+                             fallback_reason: str = ""):
+        """结束一次创新监控记录并标记接受/拒绝状态, 写入拒绝原因。"""
         if attempt_id is None or self.innovation_monitor is None:
             return
         method = self.robust.method if self.robust is not None else "none"
         self.innovation_monitor.finalize(
             attempt_id, status="accepted" if accepted else "rejected",
-            method=method)
+            method=method, fallback_reason=fallback_reason)
 
-    def _build_pos_R(self, gnss: GnssSolution) -> np.ndarray:
-        """构造位置量测噪声协方差 (自适应 sigma + 全协方差矩阵 + 各向异性高程)。
+    def _is_spd(self, matrix: np.ndarray,
+                min_eig: Optional[float] = None) -> bool:
+        """对称正定守卫: 有限、对称、最小特征值 > 阈值 (默认位置 R 下限)。"""
+        mat = np.asarray(matrix, dtype=np.float64)
+        if mat.ndim != 2 or mat.shape[0] != mat.shape[1]:
+            return False
+        if not np.all(np.isfinite(mat)):
+            return False
+        if not np.allclose(mat, mat.T, atol=1e-10):
+            return False
+        floor = self._gnss_pos_pd_min_eig if min_eig is None else float(min_eig)
+        try:
+            return float(np.linalg.eigvalsh(mat).min()) > floor
+        except np.linalg.LinAlgError:
+            return False
 
-        对角线: max(fixed_sigma, rtk_sd) — 良好历元 rtk_sd 很小, sigma 取固定值;
-        偏差历元 rtk_sd 增大, sigma 随之增大以降低 K。
-        非对角线: 从 RTK 全协方差矩阵 gnss.cov 提取, 捕获轴向相关性,
-        使 EKF 能针对性降低偏差方向上的 Kalman 增益。
+    @staticmethod
+    def _prepare_spd_covariance(P: np.ndarray,
+                                floor: float = 1e-12):
+        """对称化并修复数值负零协方差, 返回 ``(P_fixed, ok)``。
 
-        各向异性高程: SPP 高程有系统性偏差(~3m), 需放大 Down 方向 sigma 让 EKF
-        不信任高程, 依赖 INS 加速度计积分。通过 NED 旋转实现:
-          R_ned = C_e^n @ R_ecef @ (C_e^n)^T
-          R_ned[2,2] *= vertical_sigma_factor²  (Down 分量放大)
-          R_ecef = (C_e^n)^T @ R_ned @ C_e^n
-
-        time_sync 未估计时, R 中加入时间偏差不确定性 (speed × dt_offset)。
-        time_sync 估计时, 时间偏差由状态处理, R 不含 timing 项。
+        - 非有限 / 形状异常 → ``ok=False``。
+        - 相对容差 ``tol = 1e-10 * max(1.0, max|eig|)``: 最小特征值
+          ``min_eig <= -tol`` 属结构性非 PD, ``ok=False`` 不得进入更新;
+          ``-tol < min_eig < floor`` 为数值负零, 把特征值 clip 到 ``floor``
+          后特征分解重建, 保证返回 P 严格 SPD。
         """
-        base_sigma = self._gnss_pos_std.get(gnss.quality, 0.5)
-        sigma = np.array([base_sigma] * 3, dtype=np.float64)
+        mat = np.asarray(P, dtype=np.float64)
+        if mat.ndim != 2 or mat.shape[0] != mat.shape[1] \
+                or not np.all(np.isfinite(mat)):
+            return mat, False
+        mat = 0.5 * (mat + mat.T)
+        try:
+            eigvals, eigvecs = np.linalg.eigh(mat)
+        except np.linalg.LinAlgError:
+            return mat, False
+        max_abs = float(np.max(np.abs(eigvals)))
+        tol = 1e-10 * max(1.0, max_abs)
+        min_eig = float(eigvals[0])
+        if min_eig <= -tol:
+            return mat, False
+        if min_eig < floor:
+            eigvals = np.clip(eigvals, floor, None)
+            mat = (eigvecs * eigvals) @ eigvecs.T
+            mat = 0.5 * (mat + mat.T)
+        return mat, True
 
-        # 仅对 DGPS/SPP 使用 max(sigma, gnss.sd): 这些模式 sd 较可靠;
-        # RTK (Q=1/2) 的 rtklib sd 偏大保守 (FLOAT sd 可达 2-9m, 实际 0.22m),
-        # 用 base_sigma 即可, 避免 K 过低致 INS 自由漂移。
-        if (self._use_reported_gnss_sd and gnss.sd is not None
-                and np.all(gnss.sd > 0)):
-            sigma = gnss.sd * self._gnss_sd_scale * self._gnss_sd_axis_scale
-        elif (gnss.quality in self._use_gnss_sd_qualities
-                and gnss.sd is not None and np.all(gnss.sd > 0)):
-            sigma = np.maximum(sigma, gnss.sd)
+    def _build_pos_R(self, gnss: GnssSolution):
+        """构造位置量测噪声协方差, 返回 ``(R, reason)``。
 
-        R = np.diag(sigma ** 2).astype(np.float64)
+        ``reason is None`` 表示 R 有效可进入 Joseph; 否则 R 为对角先验兜底
+        (仅供创新监控记录 attempt), 本次位置量测必须被拒绝。
 
-        if gnss.cov is not None:
-            cov_off_diag = gnss.cov - np.diag(np.diag(gnss.cov))
-            axis = self._gnss_sd_scale * self._gnss_sd_axis_scale
-            R = R + (axis[:, None] * cov_off_diag * axis[None, :])
+        构造规则:
+          - 前端 sd/cov 有效时取 max(前端精度, 质量分级 floor), 不再用固定
+            σ 无条件覆盖对角线; 前端 cov 存在时保留其相关结构 (相关矩阵 ×
+            有效外方差), 避免固定对角 + 巨大 off-diag 合成非 PD R。
+          - Q1/Q2/Q4: 前端 sd 非有限/非正/超最大限, 或前端 cov 存在但
+            非有限/对角非正/相关矩阵非 SPD, 一律标记 invalid 拒绝。
+          - Q5 (SPP): 前端不可信时回退对角先验 (无相关项)。
+          - 各向异性高程在 NED 系放大 Down 分量; time-sync 未估计时加入
+            时间偏差不确定性, 速度先经上限截断, 坏状态速度不得撑大 R。
+        """
+        quality = gnss.quality
+        if quality == 1:
+            floor = self._pos_sd_floor_q1
+        elif quality == 2:
+            floor = self._pos_sd_floor_q2
+        else:
+            floor = self._pos_sd_floor_other
+        floor_vec = np.full(3, floor, dtype=np.float64)
 
+        sd_front = self._finite_3_vector(gnss.sd)
+        cov_front = self._finite_3x3(gnss.cov)
+        sd_valid = (sd_front is not None
+                    and np.all(sd_front > 0.0)
+                    and np.all(sd_front <= self._gnss_pos_max_front_sd_m))
+
+        # Q5: 前端不可信时回退对角先验, 不携带相关结构。
+        if quality == 5:
+            sd_eff = np.maximum(
+                sd_front if sd_valid else np.ones(3, dtype=np.float64), 1.0)
+            R = np.diag(
+                (sd_eff * self._gnss_sd_scale * self._gnss_sd_axis_scale) ** 2)
+            return self._finalize_pos_R(R), None
+
+        # Q1/Q2/Q4 必须有有效前端 sd。
+        if not sd_valid:
+            R = np.diag(floor_vec ** 2)
+            return self._finalize_pos_R(R), "invalid_front_sd"
+
+        if cov_front is not None:
+            sd_cov = np.sqrt(np.maximum(np.diag(cov_front), 0.0))
+            # cov 对角等价 1σ 也必须可信: sd 字段可能偏小而 cov 对角巨大, 直接
+            # 采用会把 R 撑成超大阻塞更新; 超限/非正/非有限一律拒绝。
+            if (not np.all(np.isfinite(sd_cov)) or np.any(sd_cov <= 0.0)
+                    or np.any(sd_cov > self._gnss_pos_max_front_sd_m)):
+                R = np.diag(floor_vec ** 2)
+                return self._finalize_pos_R(R), "invalid_gnss_covariance"
+            corr, corr_ok = self._correlation_matrix(cov_front)
+            if not corr_ok:
+                R = np.diag(floor_vec ** 2)
+                return self._finalize_pos_R(R), "invalid_gnss_covariance"
+            sd_eff = (np.maximum(sd_cov, floor_vec)
+                      * self._gnss_sd_scale * self._gnss_sd_axis_scale)
+            if np.any(sd_eff > self._gnss_pos_max_front_sd_m):
+                R = np.diag(floor_vec ** 2)
+                return self._finalize_pos_R(R), "invalid_gnss_covariance"
+            R = corr * np.outer(sd_eff, sd_eff)
+        else:
+            sd_eff = (np.maximum(sd_front, floor_vec)
+                      * self._gnss_sd_scale * self._gnss_sd_axis_scale)
+            if np.any(sd_eff > self._gnss_pos_max_front_sd_m):
+                R = np.diag(floor_vec ** 2)
+                return self._finalize_pos_R(R), "invalid_front_sd"
+            R = np.diag(sd_eff ** 2)
+
+        R = self._finalize_pos_R(R)
+        if not self._is_spd(R):
+            R = self._finalize_pos_R(np.diag(floor_vec ** 2))
+            return R, "non_positive_definite_R"
+        return R, None
+
+    @staticmethod
+    def _finite_3_vector(value) -> Optional[np.ndarray]:
+        """返回有限 3 维向量; 形状/有限性不满足时返回 None。"""
+        if value is None:
+            return None
+        arr = np.asarray(value, dtype=np.float64)
+        if arr.shape != (3,) or not np.all(np.isfinite(arr)):
+            return None
+        return arr
+
+    @staticmethod
+    def _finite_3x3(value) -> Optional[np.ndarray]:
+        """返回有限 3×3 矩阵; 形状/有限性不满足时返回 None。"""
+        if value is None:
+            return None
+        arr = np.asarray(value, dtype=np.float64)
+        if arr.shape != (3, 3) or not np.all(np.isfinite(arr)):
+            return None
+        return 0.5 * (arr + arr.T)
+
+    @staticmethod
+    def _correlation_matrix(cov: np.ndarray):
+        """由前端协方差构造相关矩阵; 返回 ``(corr, ok)``。
+
+        对角非正或相关矩阵非 SPD (eig_min <= 1e-6) 时 ``ok=False``。
+        """
+        diag = np.diag(cov)
+        if not np.all(diag > 0.0):
+            return None, False
+        d = np.sqrt(diag)
+        corr = cov / d[:, None] / d[None, :]
+        np.fill_diagonal(corr, 1.0)
+        # 先在原始相关系数上做 SPD 判定, 再裁剪 off-diag; 否则把越界相关
+        # 裁到 0.99 会掩盖前端协方差本身的非正定性。
+        try:
+            eig_min = float(np.linalg.eigvalsh(corr).min())
+        except np.linalg.LinAlgError:
+            return None, False
+        if eig_min <= 1e-6:
+            return None, False
+        off_diag = ~np.eye(3, dtype=bool)
+        corr[off_diag] = np.clip(corr[off_diag], -0.99, 0.99)
+        return corr, True
+
+    def _finalize_pos_R(self, R: np.ndarray) -> np.ndarray:
+        """高程各向异性放大 + time-sync 等效速度截断项 + 对称化。"""
+        R = 0.5 * (R + R.T)
         # 各向异性高程: 在 NED 系放大 Down 分量 (SPP 高程偏差大)
         if self._vertical_sigma_factor != 1.0:
             lat, lon, _ = ecef2llh(self.ins_update.state.pos_e)
@@ -379,8 +679,11 @@ class LcEstimator:
 
         if not self.si.has_time_sync() and self._gnss_time_sync_noise_s > 0.0:
             speed = float(np.linalg.norm(self.ins_update.state.vel_e))
-            dt_offset = self._gnss_time_sync_noise_s
-            sigma_timing = speed * dt_offset
+            if not np.isfinite(speed) or speed < 0.0:
+                speed_eff = 0.0
+            else:
+                speed_eff = min(speed, self._gnss_time_sync_max_speed_mps)
+            sigma_timing = speed_eff * self._gnss_time_sync_noise_s
             R = R + (sigma_timing ** 2) * np.eye(3) / 3.0
 
         return 0.5 * (R + R.T)
@@ -393,12 +696,27 @@ class LcEstimator:
           att: -skew(C_b_e @ lever) (杆臂姿态贡献)
           lever_arm: skew(w_ie_e) @ C_b_e - C_b_e @ skew(w_b_ib) (jacobian_v_dla)
           time_sync: C_b_e @ skew(w_b_ib)² @ lever + a_e (jacobian_v_dt)
+
+        健康门在构造创新/监控记录**之前**执行: 速度或缺测、vel_sd 缺测/
+        形状不符/非有限/非正/超阈、速度模非有限或超上限, 一律安静返回,
+        不写 innovation/attempt/日志。不接受任何历元间位置差分速度。
         """
-        if gnss.velocity is None:
+        if not self._use_gnss_velocity_update:
+            return
+        vel = self._finite_3_vector(gnss.velocity)
+        vel_sd = self._finite_3_vector(gnss.vel_sd)
+        if vel is None or vel_sd is None:
+            return
+        if np.any(vel_sd <= 0.0):
+            return
+        if float(np.max(vel_sd)) > self._gnss_vel_max_sd:
+            return
+        speed = float(np.linalg.norm(vel))
+        if not np.isfinite(speed) or speed > self._gnss_vel_max_norm_mps:
             return
         state = self.ins_update.state
         si = self.si
-        Z = state.vel_e - gnss.velocity
+        Z = state.vel_e - vel
         H = np.zeros((3, si.dim), dtype=np.float64)
         H[:, si.vel:si.vel+3] = np.eye(3)
 
@@ -431,16 +749,15 @@ class LcEstimator:
         self._finalize_innovation(attempt_id, accepted)
 
     def _build_vel_R(self, gnss: GnssSolution) -> np.ndarray:
-        """构造速度量测噪声协方差。
+        """构造速度量测噪声协方差 (对角)。
 
-        RTK relpos 的 vel_sd 可能极大 (如 20+ m/s), 导致 K≈0 速度更新无效。
-        对此类情况 cap 到 _gnss_vel_std, 使 EKF 能有效利用速度量测。
+        进入本函数前健康门已保证 vel_sd 有限、3 维、全正且未超阈; 这里只
+        以 ``gnss_vel_std`` 作为下限 floor (不再把超阈 vel_sd 截断到 0.5,
+        超阈历元已在门外被跳过)。
         """
-        if gnss.vel_sd is not None and np.all(gnss.vel_sd > 0):
-            vel_sd = np.minimum(gnss.vel_sd, self._gnss_vel_std)
-            R = np.diag(vel_sd ** 2).astype(np.float64)
-        else:
-            R = np.diag([self._gnss_vel_std ** 2] * 3).astype(np.float64)
+        vel_sd = np.maximum(
+            np.asarray(gnss.vel_sd, dtype=np.float64), self._gnss_vel_std)
+        R = np.diag(vel_sd ** 2).astype(np.float64)
         return 0.5 * (R + R.T)
 
     def joseph_update(self, Z: np.ndarray, H: np.ndarray,
@@ -479,7 +796,53 @@ class LcEstimator:
                 scale = (innov_norm / innov_clip) ** 2
                 R = R * scale
 
-        P_before = self.P.copy()
+        # ---- 全局有限性 / SPD 守卫: 非有限或非 PD 输入一律不得进入候选解 ----
+        Z_arr = np.asarray(Z, dtype=np.float64)
+        H_arr = np.asarray(H, dtype=np.float64)
+        R_arr = np.asarray(R, dtype=np.float64)
+        P_arr = np.asarray(self.P, dtype=np.float64)
+        rejection_meta = {
+            "kind": str(update_kind),
+            "timestamp": (float(update_timestamp)
+                          if update_timestamp is not None else None),
+        }
+        if (Z_arr.ndim != 1 or H_arr.ndim != 2
+                or R_arr.ndim != 2 or P_arr.ndim != 2
+                or H_arr.shape[0] != Z_arr.size
+                or R_arr.shape != (Z_arr.size, Z_arr.size)
+                or H_arr.shape[1] != n
+                or P_arr.shape != (n, n)):
+            self.last_update_rejection = {
+                "reason": "invalid_dimensions", **rejection_meta}
+            return False
+        if not (np.all(np.isfinite(Z_arr)) and np.all(np.isfinite(H_arr))
+                and np.all(np.isfinite(R_arr))
+                and np.all(np.isfinite(P_arr))):
+            self.last_update_rejection = {
+                "reason": "non_finite_input", **rejection_meta}
+            return False
+        R_sym = 0.5 * (R_arr + R_arr.T)
+        # R/S 是测量噪声与创新协方差, 要求严格正下界; P 允许被冻结/极小先验
+        # 方差, 并修复数值负零, 仅结构性非 PD (负特征值超相对容差) 才拒绝。
+        if not self._is_spd(R_sym, min_eig=1e-12):
+            self.last_update_rejection = {
+                "reason": "non_positive_definite_R", **rejection_meta}
+            return False
+        P_fixed, p_ok = self._prepare_spd_covariance(P_arr)
+        if not p_ok:
+            self.last_update_rejection = {
+                "reason": "non_positive_definite_P", **rejection_meta}
+            return False
+        P_arr = P_fixed
+        self.P = P_fixed
+        S_guard = H_arr @ P_arr @ H_arr.T + R_sym
+        if not self._is_spd(S_guard, min_eig=1e-12):
+            self.last_update_rejection = {
+                "reason": "non_positive_definite_S", **rejection_meta}
+            return False
+
+        P_before = P_arr.copy()
+        x_before = self.x.copy()
 
         def solve_candidate(noise_scale, *, suppress_rotation=False):
             """按给定噪声倍率构造一次候选更新并检查外参步长约束。"""
@@ -583,6 +946,15 @@ class LcEstimator:
             self.P = self.mounting_uncertainty.joseph_update(
                 P_before, H, Hc, R_used, K)
         self.P = 0.5 * (self.P + self.P.T)
+        P_after, p_after_ok = self._prepare_spd_covariance(self.P)
+        if not p_after_ok:
+            # 结构性非正定: 回滚状态与协方差, 不提交本次更新。
+            self.x = x_before
+            self.P = P_before
+            self.last_update_rejection = {
+                "reason": "non_positive_definite_P_after", **rejection_meta}
+            return False
+        self.P = P_after
         diag = {
             "kind": str(update_kind),
             "timestamp": (float(update_timestamp)

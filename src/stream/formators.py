@@ -25,7 +25,12 @@ from src.core.data_types import (
     RateImuData,
     SensorData,
 )
-from src.core.time_utils import ymdhms_to_gpst, gpst_to_unix, unix_to_gpst
+from src.core.time_utils import (
+    ymdhms_to_gpst,
+    gpst_to_unix,
+    unix_to_gpst,
+    utc_to_gpst_unix,
+)
 
 
 # GREAT ``DataFormat/AxisOrder`` 值 → 输出到项目 FRD 的三轴 (源索引, 符号)。
@@ -137,14 +142,10 @@ class EuRoCImuFormator(FormatorBase):
             raise ValueError(f"invalid numeric field in EuRoC IMU row: {exc}") from exc
         if not np.all(np.isfinite([wx, wy, wz, ax, ay, az])):
             raise ValueError("EuRoC IMU row must contain finite values")
-        timestamp = timestamp_ns / 1e9
-        week, sow = unix_to_gpst(timestamp)
-        # 与 rtklib-py 的 epoch2time 一致: 把 GPS 时间当作 UTC 处理 (伪 Unix GPS)
-        # 这样 imu.timestamp 与 obsr.t.time + obsr.t.sec 在同一时间系
-        # rtklib-py 内部 epoch2time 把 RINEX GPS 时间当作 UTC, 比真实 Unix UTC 多 18s leap
-        # unix_to_gpst/gpst_to_unix 互为逆运算 (未考虑 leap), 故直接 +18s 对齐
-        LEAP_SECONDS = 18  # 2025年 GPS-UTC = 18s
-        timestamp = gpst_to_unix(week, sow) + LEAP_SECONDS
+        utc_timestamp = timestamp_ns / 1e9
+        # EuRoC stores true UTC. GNSS calendar epochs in this project are
+        # GPST-like Unix timestamps, so align by the offset at this UTC epoch.
+        timestamp = utc_to_gpst_unix(utc_timestamp)
         week, sow = unix_to_gpst(timestamp)
         imu = ImuMeasurement(
             timestamp=timestamp,

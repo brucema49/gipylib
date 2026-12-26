@@ -234,11 +234,27 @@ class TcIntegration:
         self._consecutive_failures: int = 0
         self._recovery_threshold: int = 10  # 连续失败 10 个历元后尝试恢复
         tc_cfg = config.get("tc", {}) if isinstance(config, dict) else {}
+        self._recovery_wait_s = float(
+            tc_cfg.get("degrade", {}).get("reboot_threshold", 30.0))
+        self._recovery_wait_for_gnss_outage = bool(
+            tc_cfg.get("recovery_wait_for_gnss_outage", False))
+        self._last_recovery_attempt_time: float | None = None
         # GREAT does not overwrite the INS trajectory with an unrelated SPP
         # position after a rejected DD epoch.  Keep the legacy fallbacks
         # available to other applications, but allow the formal GREAT
         # comparison profiles to disable both reset mechanisms explicitly.
         self._spp_fallback_enabled = bool(tc_cfg.get("spp_fallback_enable", True))
+        # 本历元有效且实际进入 TC 量测的唯一卫星数门限。注意: 量测行数
+        # (码/相位/多普勒) 不等于卫星数; 一颗卫星可贡献多行观测。
+        self._min_obs_satellites = int(
+            tc_cfg.get("min_observation_satellites", 4))
+        if self._min_obs_satellites < 0:
+            raise ValueError("tc.min_observation_satellites must be >= 0")
+        # 位置跳变门限: 协方差自适应。绝对下限拦截收敛状态下的极端 false fix;
+        # 发散后先验位置方差增大时, 门限按 scale·σ_pos 同步放大, 避免可信的
+        # 大拉回被固定米级门限持续回滚形成死锁。
+        self._jump_gate_scale = float(tc_cfg.get("jump_gate_scale", 3.0))
+        self._jump_gate_abs_m = float(tc_cfg.get("jump_gate_abs_m", 50.0))
         self._auto_recovery_enabled = bool(tc_cfg.get("auto_recovery", True))
         self._velocity_guard_enabled = bool(tc_cfg.get("velocity_guard_enable", True))
         # Stage A: run AR after a successful measurement update and use the
@@ -250,8 +266,19 @@ class TcIntegration:
         # Pure observation-only writers; they never touch the filter state.
         self._residual_fp = self._ar_fp = None
         self._residual_writer = self._ar_writer = None
+        self._gnss_event_fp = None
+        self._gnss_event_writer = None
         residual_path = str(tc_cfg.get("residual_log_path", "") or "")
         ar_path = str(tc_cfg.get("ar_log_path", "") or "")
+        event_path = str(tc_cfg.get("gnss_event_log", "") or "")
+        if event_path:
+            p = Path(event_path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            self._gnss_event_fp = p.open("w", newline="", encoding="utf-8")
+            self._gnss_event_writer = csv.writer(self._gnss_event_fp)
+            self._gnss_event_writer.writerow([
+                "timestamp", "accepted", "recovery", "mode", "reason",
+                "n_sat"])
         if residual_path:
             p = Path(residual_path)
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -393,7 +420,9 @@ class TcIntegration:
                         self._matrix_diagnostics = None
             finally:
                 try:
-                    for fp in (self._residual_fp, self._ar_fp):
+                    for fp in (getattr(self, "_residual_fp", None),
+                               getattr(self, "_ar_fp", None),
+                               getattr(self, "_gnss_event_fp", None)):
                         if fp is not None:
                             try:
                                 fp.close()
@@ -401,10 +430,36 @@ class TcIntegration:
                                 pass
                     self._residual_fp = self._ar_fp = None
                     self._residual_writer = self._ar_writer = None
+                    self._gnss_event_fp = None
+                    self._gnss_event_writer = None
                 finally:
                     motion = getattr(self, "motion", None)
                     if motion is not None:
                         motion.close()
+
+    def _record_gnss_event(self, timestamp: float, *, accepted: bool,
+                           recovery: bool, mode: str, reason: str,
+                           n_sat: int | None = None) -> None:
+        """Write an opt-in GNSS attempt or recovery reset event."""
+        writer = getattr(self, "_gnss_event_writer", None)
+        if writer is None:
+            return
+        try:
+            writer.writerow([
+                f"{float(timestamp):.6f}", int(bool(accepted)),
+                int(bool(recovery)), str(mode), str(reason),
+                "" if n_sat is None else int(n_sat)])
+            fp = getattr(self, "_gnss_event_fp", None)
+            if fp is not None:
+                fp.flush()
+        except (OSError, ValueError) as exc:
+            logger.warning("TC GNSS event log disabled after write failure: %s", exc)
+            try:
+                self._gnss_event_fp.close()
+            except (AttributeError, OSError):
+                pass
+            self._gnss_event_fp = None
+            self._gnss_event_writer = None
 
     def _disable_matrix_diagnostics(self, exc: Exception) -> None:
         logger.warning("TC matrix diagnostics disabled after write failure: %s", exc)
@@ -1811,6 +1866,10 @@ class TcIntegration:
         self._last_ns = ns
         self._last_gnss_t = init_state.timestamp
         self.last_gnss_update_time = float(t_gnss)
+        self._last_recovery_attempt_time = None
+        self._record_gnss_event(
+            t_gnss, accepted=True, recovery=False,
+            mode=self._mode, reason="initialization")
         setter = getattr(
             getattr(self, "motion", None),
             "set_last_gnss_update_time", None)
@@ -1922,6 +1981,44 @@ class TcIntegration:
 
     # ===== TC 量测触发 =====
 
+    @staticmethod
+    def _count_observation_satellites(info: dict) -> int:
+        """Count unique satellites actually used in this epoch's measurement.
+
+        The count is derived from the accepted measurement rows, never from raw
+        RINEX line counts.  Code / phase / Doppler rows belong to the same
+        satellite and must be de-duplicated.  SPP exposes ``observations`` /
+        ``sats``; DD modes expose ``observations`` (sat + ref_sat) and
+        ``pairs``.
+        """
+        if not isinstance(info, dict):
+            return 0
+        sats: set[int] = set()
+        for obs in info.get("observations", ()) or ():
+            if not isinstance(obs, dict):
+                continue
+            for key in ("sat", "ref_sat"):
+                val = obs.get(key)
+                if val is not None and str(val) != "":
+                    try:
+                        sats.add(int(val))
+                    except (TypeError, ValueError):
+                        continue
+        if not sats:
+            for sat in info.get("sats", ()) or ():
+                try:
+                    sats.add(int(sat))
+                except (TypeError, ValueError):
+                    continue
+        if not sats:
+            for pair in info.get("pairs", ()) or ():
+                try:
+                    sats.add(int(pair[0]))
+                    sats.add(int(pair[1]))
+                except (TypeError, ValueError, IndexError):
+                    continue
+        return len(sats)
+
     def _trigger_meas(self, interp_imu: ImuMeasurement,
                       obsr, obsb, nav, t_gnss: float) -> None:
         """GVINS 风格: 构造 TC 量测 + 触发更新。
@@ -1941,6 +2038,11 @@ class TcIntegration:
         # 这样 innovation 用 clk=0 计算, KF 每历元独立估计钟差,
         # 避免 SPP 初始化的 (pos,clk) 自洽性导致位置误差被钟差吸收
         self._est.reset_clk_variance()
+        # 卫星门限拒绝时回滚 build 阶段对估计器状态/协方差的写回。
+        # RTK 路径的 udbias 会在构造双差前推进模糊度时域状态 (周跳重置/
+        # 随机游走/重播种), 若该历元卫星不足被门限拒绝, 必须把这些写回
+        # 一并撤销, 保证不足 4 星的历元对 INS/GNSS 状态零改变。
+        gate_state_snapshot = self._est.snapshot_update_state()
         # 构造 effective_x: amb/clk 部分用 effective (stored + error)
         # 此时 clk_stored=0, x[clk]=0, 故 effective clk=0
         x = self._est.effective_x()
@@ -1966,6 +2068,9 @@ class TcIntegration:
                     self._est.state, obsr, nav, si, x=x, obsb=obsb)
         except Exception as e:
             logger.warning(f"TC meas build 异常 (mode={mode}): {e}")
+            self._record_gnss_event(
+                t_gnss, accepted=False, recovery=False,
+                mode=mode, reason="measurement_build_exception")
             previous_mode = self._degrade.current_mode
             self._degrade.on_fail(self._est, "build_error")
             if self._degrade.current_mode != previous_mode:
@@ -1980,33 +2085,36 @@ class TcIntegration:
         # udbias 已在 build 内执行 (rtk 模式), 更新上一历元时刻供下一历元
         self._prev_obs_t = copy(obsr.t)
 
-        if len(v) == 0:
-            # 量测构建返回空 (卫星被 outlier 拒绝/共视卫星不足):
-            # 用 SPP 3D 位置做 fallback 位置更新, 防止 INS 自由漂移
-            logger.debug(f"TC no_meas (mode={mode}, t={t_gnss:.3f}): "
-                         f"obsr sats={len(obsr.sat)}, obsb sats={len(obsb.sat) if obsb is not None else 0}")
-            if (self._spp_fallback_enabled
-                    and self._spp_fallback_update(obsr, obsb, nav, t_gnss)):
-                self._last_gnss_update_accepted = True
-                self.last_gnss_update_time = float(t_gnss)
-                setter = getattr(
-                    getattr(self, "motion", None),
-                    "set_last_gnss_update_time", None)
-                if setter is not None:
-                    setter(self.last_gnss_update_time)
-                self._emit_final_measurement_trace(
-                    trace_builder, status="rejected_gate", accepted=False,
-                )
-                return
-            self._on_meas_failure(obsr, obsb, nav, t_gnss)
+        # 更新 num_sv / quality
+        n_meas = info.get("n", len(v))
+        self._last_ns = n_meas
+        # 本历元有效且实际进入 TC 量测的唯一卫星数 (码/相位/多普勒行数
+        # 不等于卫星数, 原始 RINEX 行数也不得冒充卫星数)。
+        n_sat = self._count_observation_satellites(info)
+
+        # 卫星数不足: 整历元不参与任何 GNSS 量测更新。不走 SPP fallback
+        # 变相更新, 不刷新 last_gnss_update_time, 也不记为 accepted。
+        if n_sat < self._min_obs_satellites:
+            logger.debug(
+                f"TC insufficient satellites (mode={mode}, t={t_gnss:.3f}): "
+                f"n_sat={n_sat} < {self._min_obs_satellites}, skip epoch, "
+                f"obsr={len(obsr.sat)}, "
+                f"obsb={len(obsb.sat) if obsb is not None else 0}")
+            # 撤销 build 阶段 (RTK udbias 等) 对估计器状态/协方差的写回,
+            # 该历元等价于只有 INS 递推, GNSS 状态不推进。
+            restore = getattr(self._est, "restore_update_state", None)
+            if restore is not None:
+                restore(gate_state_snapshot)
+            self._on_meas_failure(obsr, obsb, nav, t_gnss, recover=False)
+            self._record_gnss_event(
+                t_gnss, accepted=False, recovery=False,
+                mode=mode, reason="insufficient_observation_satellites",
+                n_sat=n_sat)
             self._emit_final_measurement_trace(
                 trace_builder, status="rejected_gate", accepted=False,
             )
             return
 
-        # 更新 num_sv / quality
-        n_meas = info.get("n", len(v))
-        self._last_ns = n_meas
         # Q 值: SPP=5, RTD=4, RTK FIX=1, RTK FLOAT=2
         # armode=0 (无模糊度解算) 时 _amb_fixed 始终为 False → Q=2 (FLOAT)
         if mode == "spp":
@@ -2015,32 +2123,6 @@ class TcIntegration:
             self._last_q = 1 if self._amb_fixed else 2
         else:  # rtd
             self._last_q = 4
-
-        # 量测数不足时用 SPP 位置 fallback (防止 INS 自由漂移)
-        # 1-3 个伪距无法约束 15+ 维状态, 但 SPP 最小二乘能解算 3D 位置
-        min_meas = 4
-        if n_meas < min_meas:
-            logger.debug(f"TC skip_meas (mode={mode}, t={t_gnss:.3f}): "
-                         f"n_meas={n_meas} < {min_meas}, try SPP fallback, "
-                         f"obsr={len(obsr.sat)}, obsb={len(obsb.sat) if obsb is not None else 0}")
-            if (self._spp_fallback_enabled
-                    and self._spp_fallback_update(obsr, obsb, nav, t_gnss)):
-                self._last_gnss_update_accepted = True
-                self.last_gnss_update_time = float(t_gnss)
-                setter = getattr(
-                    getattr(self, "motion", None),
-                    "set_last_gnss_update_time", None)
-                if setter is not None:
-                    setter(self.last_gnss_update_time)
-                self._emit_final_measurement_trace(
-                    trace_builder, status="rejected_gate", accepted=False,
-                )
-                return
-            self._on_meas_failure(obsr, obsb, nav, t_gnss, recover=False)
-            self._emit_final_measurement_trace(
-                trace_builder, status="rejected_gate", accepted=False,
-            )
-            return
 
         # 收敛期保护: 前 _convergence_warmup 个历元禁用跳变检验
         # 初始化后模糊度未收敛, 位置会自然调整, 跳变检验会误拒
@@ -2152,6 +2234,9 @@ class TcIntegration:
                 t_gnss, v, H, R, np.asarray(v) - H @ pre_x, info,
                 "rejected_gate")
             self._on_meas_failure(obsr, obsb, nav, t_gnss)
+            self._record_gnss_event(
+                t_gnss, accepted=False, recovery=False,
+                mode=mode, reason="postfit_gate")
             self._emit_final_measurement_trace(
                 trace_builder, status="rejected_gate", accepted=False,
                 state=self._est.state, P=self._est.P, x=pre_x,
@@ -2285,16 +2370,22 @@ class TcIntegration:
         self._meas_count += 1
         self._consecutive_failures = 0  # 量测成功, 重置失败计数
 
-        # 位置跳变检测: 若单次量测更新导致位置跳变 > 50m, 视为 false fix, 回滚
-        # 收敛期跳过此检验 (模糊度收敛过程中位置会自然调整)
-        # 阈值 50m: 仅拦截极端 false fix, 允许 RTK FLOAT 的正常调整
+        # 位置跳变检测: 协方差自适应门限。收敛状态下用绝对下限拦截极端
+        # false fix; 发散后先验位置 1σ 增大, 门限按 scale·σ_pos 同步放大,
+        # 避免健康 GNSS 的大拉回被固定米级门限持续回滚形成死锁。新息本身的
+        # 一致性由上游 postfit/robust/创新监控门限负责, 本层只做 false fix 保护。
         if not in_warmup:
             post_update_pos = self._est.state.pos_e
             pos_jump = float(np.linalg.norm(post_update_pos - pre_update_pos))
-            if pos_jump > 50.0:
+            pos_prior_var = np.diag(
+                pre_p[si.pos:si.pos + 3, si.pos:si.pos + 3])
+            sigma_pos = float(np.sqrt(max(np.max(pos_prior_var), 0.0)))
+            jump_limit = self._jump_limit(sigma_pos)
+            if pos_jump > jump_limit:
                 logger.warning(
                     f"TC pos_jump_reject (mode={mode}, t={t_gnss:.3f}): "
-                    f"jump={pos_jump:.2f}m > 30m, false fix suspected, "
+                    f"jump={pos_jump:.2f}m > limit={jump_limit:.2f}m "
+                    f"(sigma_pos={sigma_pos:.2f}m), false fix suspected, "
                     f"reset ambiguity & rollback")
                 # 事务回滚: tc_meas_update 已完成反馈, 恢复所有被修改的
                 # INS/GNSS 状态与协方差, 并把监控记录结算为 rejected
@@ -2318,11 +2409,18 @@ class TcIntegration:
                 if finalize_monitor is not None:
                     finalize_monitor(status="rejected_rollback",
                                      fallback_reason="position_jump")
-                # 不降级: 回滚位置 + 重置模糊度即可, 降级到 imu_only 更危险
+                self._record_gnss_event(
+                    t_gnss, accepted=False, recovery=False,
+                    mode=mode, reason="position_jump_rollback",
+                    n_sat=n_sat)
+                # 跳变回滚按一次量测失败走受控恢复路径 (失败计数由
+                # _on_meas_failure 累计), 避免回滚后失败计数被清零、INS 始终
+                # 停在漂移状态形成死锁。
+                self._on_meas_failure(obsr, obsb, nav, t_gnss, recover=True)
                 self._emit_final_measurement_trace(
                     trace_builder, status="rejected_rollback", accepted=False,
                     state=self._est.state, P=self._est.P, x=feedback_x,
-                    reason="pos_jump", pos_jump_m=pos_jump, limit_m=50.0,
+                    reason="pos_jump", pos_jump_m=pos_jump, limit_m=jump_limit,
                 )
                 return
 
@@ -2337,6 +2435,10 @@ class TcIntegration:
             "set_last_gnss_update_time", None)
         if setter is not None:
             setter(self.last_gnss_update_time)
+        self._last_recovery_attempt_time = None
+        self._record_gnss_event(
+            t_gnss, accepted=True, recovery=False,
+            mode=mode, reason="accepted")
         self._maybe_align_yaw(t_gnss)
         self._emit_final_measurement_trace(
             trace_builder, status="accepted", accepted=True,
@@ -2613,12 +2715,128 @@ class TcIntegration:
             return
         if not self._auto_recovery_enabled:
             return
+        last_update = getattr(self, "last_gnss_update_time", None)
+        wait_s = float(getattr(self, "_recovery_wait_s", 0.0))
+        if getattr(self, "_recovery_wait_for_gnss_outage", False):
+            if (last_update is None
+                    or t_gnss - float(last_update) < wait_s):
+                return
+            last_recovery = getattr(self, "_last_recovery_attempt_time", None)
+            if (last_recovery is not None
+                    and t_gnss - float(last_recovery) < wait_s):
+                return
+            self._last_recovery_attempt_time = float(t_gnss)
+            self._try_recovery(obsr, obsb, nav, t_gnss)
+            return
         if self._consecutive_failures < self._recovery_threshold:
             return
         # 避免频繁尝试: 每次失败后才尝试, 成功后计数清零
         if self._consecutive_failures % self._recovery_threshold != 0:
             return
         self._try_recovery(obsr, obsb, nav, t_gnss)
+
+    def _jump_limit(self, sigma_pos: float) -> float:
+        """协方差自适应位置跳变门限: 绝对下限与 scale·σ_pos 取大。"""
+        sigma_pos = float(max(sigma_pos, 0.0))
+        return max(self._jump_gate_abs_m,
+                   self._jump_gate_scale * sigma_pos)
+
+    @staticmethod
+    def _apply_recovery_reset(est, si, spp_pos, x_spp, pos_sigma, vel_sigma):
+        """受控恢复重置: 位置拉到健康 GNSS 解, 速度/姿态/零偏保留。
+
+        - 速度不清零: 沿用发散期间的 INS 速度; 速度协方差优先保留当前 P 对角项,
+          失正/非有限时才回落到配置 vel_sigma。
+        - 位置/速度方差来自传入的配置/几何 sigma, 不硬编码 10 m / 10 m/s。
+        - 钟差/模糊度重置; 位置/速度/钟差/模糊度与其余状态的交叉协方差清零;
+          最后强制 P 对称、有限、对角非负。
+        """
+        vel_retained = est.state.vel_e.copy()
+        vel_prior_var = np.diag(
+            est.P[si.vel:si.vel + 3, si.vel:si.vel + 3]).copy()
+
+        est.state.pos_e = np.asarray(spp_pos, dtype=np.float64).copy()
+        est.state.vel_e = vel_retained
+
+        est.x[:] = 0.0
+        for k in range(3):
+            est.P[si.pos + k, si.pos + k] = pos_sigma ** 2
+        for k in range(3):
+            prior_var = vel_prior_var[k]
+            est.P[si.vel + k, si.vel + k] = (
+                prior_var if np.isfinite(prior_var) and prior_var > 0.0
+                else vel_sigma ** 2)
+
+        # 钟差: 重置
+        if si.clk_bias >= 0:
+            for k in range(4):
+                est.P[si.clk_bias + k, si.clk_bias + k] = 100.0 ** 2
+            est._clk_stored[:] = 0.0
+            if len(x_spp) >= 6:
+                est._clk_stored[0] = float(x_spp[3])
+                est._clk_stored[1] = float(x_spp[4])
+                est._clk_stored[2] = float(x_spp[5])
+                if len(x_spp) >= 7:
+                    est._clk_stored[3] = float(x_spp[6])
+                for k in range(4):
+                    est.P[si.clk_bias + k, si.clk_bias + k] = 10.0 ** 2
+        # 模糊度: 重置
+        if si.has_ambiguity():
+            est._N_stored[:] = 0.0
+            amb_slice = slice(si.amb_start, si.amb_start + si.n_amb)
+            est.P[:, amb_slice] = 0.0
+            est.P[amb_slice, :] = 0.0
+            for k in range(si.n_amb):
+                est.P[si.amb_start + k, si.amb_start + k] = 100.0 ** 2
+
+        reset_idx = list(range(si.pos, si.vel + 3))
+        if si.clk_bias >= 0:
+            reset_idx.extend(range(si.clk_bias, si.clk_bias + 4))
+        if si.has_ambiguity():
+            reset_idx.extend(range(si.amb_start, si.amb_start + si.n_amb))
+        keep_idx = [i for i in range(si.dim) if i not in set(reset_idx)]
+        for i in reset_idx:
+            for j in keep_idx:
+                est.P[i, j] = 0.0
+                est.P[j, i] = 0.0
+
+        est.P = 0.5 * (est.P + est.P.T)
+        est.P = np.where(np.isfinite(est.P), est.P, 0.0)
+        p_diag = np.diag(est.P).copy()
+        p_diag[p_diag < 0.0] = 0.0
+        np.fill_diagonal(est.P, p_diag)
+
+    @staticmethod
+    def _count_valid_spp_satellites(obsr, rs, svh) -> int:
+        """SPP 健康判据的有效卫星数 (rtklib-py ``Sol.ns`` 缺省为 0)。
+
+        ``estpos`` 仅在有效伪距行数与秩约束达到 NX 时才置
+        ``sol.stat=SOLQ_SINGLE``, 但不回填 ``sol.ns``。这里按观测伪距非零、
+        卫星位置有效、卫星健康标志为 0 统计唯一卫星数, 供恢复健康门限使用。
+        """
+        try:
+            sat = np.asarray(obsr.sat).reshape(-1)
+            P = np.asarray(obsr.P, dtype=float)
+            if P.ndim == 1:
+                P = P.reshape(-1, 1)
+            n = min(len(sat), P.shape[0])
+            valid = np.zeros(len(sat), dtype=bool)
+            valid[:n] = P[:n, 0] != 0.0
+            rs_arr = np.asarray(rs, dtype=float)
+            if rs_arr.ndim == 2 and rs_arr.shape[0] >= n:
+                valid[:n] &= (
+                    np.linalg.norm(rs_arr[:n, :3], axis=1) > 6378137.0)
+            if svh is not None:
+                svh_arr = np.asarray(svh).reshape(-1)
+                if len(svh_arr) >= n:
+                    valid[:n] &= svh_arr[:n] == 0
+            return int(len(set(sat[valid].tolist())))
+        except (AttributeError, TypeError, ValueError):
+            try:
+                return int(len(set(
+                    int(s) for s in np.asarray(obsr.sat).reshape(-1))))
+            except (AttributeError, TypeError, ValueError):
+                return 0
 
     def _try_recovery(self, obsr, obsb, nav, t_gnss: float) -> bool:
         """SPP 恢复: 用 SPP 位置重置 INS 状态, 重置降级管理器。
@@ -2644,69 +2862,54 @@ class TcIntegration:
             sol, x_spp = estpos_for_init(
                 obsr, nav, rs[:, :3], dts, svh,
                 resolve_gnss_systems(nav, self._cfg))
-            if not sol.stat:
+            spp_pos = np.asarray(x_spp[:3], dtype=np.float64)
+            n_sol_sat = int(getattr(sol, "ns", 0) or 0)
+            if n_sol_sat <= 0 and bool(sol.stat):
+                n_sol_sat = self._count_valid_spp_satellites(
+                    obsr, rs, svh)
+            health_ok = (bool(sol.stat)
+                         and n_sol_sat >= self._min_obs_satellites
+                         and np.all(np.isfinite(spp_pos))
+                         and np.all(np.isfinite(sol.rr[:3])))
+            if not health_ok:
                 self._restore_nav(nav, saved_x, saved_P, saved_fix, saved_lock)
                 logger.warning(
-                    f"TC recovery_fail (t={t_gnss:.1f}): SPP stat={sol.stat}")
+                    f"TC recovery_fail (t={t_gnss:.1f}): SPP stat={sol.stat} "
+                    f"ns={n_sol_sat} pos_finite={np.all(np.isfinite(spp_pos))}")
+                reason = (f"spp_recovery_failed_stat_{sol.stat}"
+                          if not sol.stat else
+                          ("spp_recovery_failed_few_sat"
+                           if n_sol_sat < self._min_obs_satellites else
+                           "spp_recovery_failed_nonfinite"))
+                self._record_gnss_event(
+                    t_gnss, accepted=False, recovery=True,
+                    mode=self._degrade.current_mode, reason=reason,
+                    n_sat=n_sol_sat)
                 return False
         except Exception as e:
             self._restore_nav(nav, saved_x, saved_P, saved_fix, saved_lock)
             logger.warning(f"TC recovery_excp (t={t_gnss:.1f}): {e}")
+            self._record_gnss_event(
+                t_gnss, accepted=False, recovery=True,
+                mode=self._degrade.current_mode,
+                reason="spp_recovery_exception")
             return False
         self._restore_nav(nav, saved_x, saved_P, saved_fix, saved_lock)
 
-        # SPP 成功: 用 SPP 位置重置 INS 状态
-        spp_pos = x_spp[:3].copy()
+        # SPP 健康解: 用 SPP 位置做受控绝对位置重置。
         est = self._est
         si = est.si
+        gnss_cfg = self._cfg.get("gnss", {}) or {}
 
-        # 重置 INS 物理状态 (保留姿态: 发散期间姿态可能仍可信)
-        est.state.pos_e = spp_pos.copy()
-        est.state.vel_e = np.zeros(3, dtype=np.float64)
+        # 位置/速度重置不确定度: 取自配置的 GNSS 先验 sigma, 不再硬编码
+        # SPP ~10m / 固定 10 m/s。配置缺失时回落到保守默认 (30 m / 10 m/s)。
+        pos_sigma = float(gnss_cfg.get("sig_p0",
+                            gnss_cfg.get("sing_p0", 30.0)))
+        vel_sigma = float(gnss_cfg.get("sig_v0",
+                            gnss_cfg.get("sing_v0", 10.0)))
 
-        # 重置 EKF 误差状态和协方差
-        est.x[:] = 0.0
-        # 位置: SPP 精度 ~10m
-        for k in range(3):
-            est.P[si.pos + k, si.pos + k] = 10.0 ** 2
-        # 速度: 未知, 大方差
-        for k in range(3):
-            est.P[si.vel + k, si.vel + k] = 10.0 ** 2
-        # 姿态: 保留原方差 (姿态可能仍可信)
-        # 零偏/杆臂等: 保留原方差
-        # 钟差: 重置
-        if si.clk_bias >= 0:
-            for k in range(4):
-                est.P[si.clk_bias + k, si.clk_bias + k] = 100.0 ** 2
-            est._clk_stored[:] = 0.0
-            if len(x_spp) >= 6:
-                est._clk_stored[0] = float(x_spp[3])
-                est._clk_stored[1] = float(x_spp[4])
-                est._clk_stored[2] = float(x_spp[5])
-                if len(x_spp) >= 7:
-                    est._clk_stored[3] = float(x_spp[6])
-                for k in range(4):
-                    est.P[si.clk_bias + k, si.clk_bias + k] = 10.0 ** 2
-        # 模糊度: 重置
-        if si.has_ambiguity():
-            est._N_stored[:] = 0.0
-            amb_slice = slice(si.amb_start, si.amb_start + si.n_amb)
-            est.P[:, amb_slice] = 0.0
-            est.P[amb_slice, :] = 0.0
-            for k in range(si.n_amb):
-                est.P[si.amb_start + k, si.amb_start + k] = 100.0 ** 2
-
-        # 清零交叉协方差 (位置/速度/钟差/模糊度与其他状态的交叉项)
-        reset_idx = list(range(si.pos, si.vel + 3))
-        if si.clk_bias >= 0:
-            reset_idx.extend(range(si.clk_bias, si.clk_bias + 4))
-        if si.has_ambiguity():
-            reset_idx.extend(range(si.amb_start, si.amb_start + si.n_amb))
-        keep_idx = [i for i in range(si.dim) if i not in set(reset_idx)]
-        for i in reset_idx:
-            for j in keep_idx:
-                est.P[i, j] = 0.0
-                est.P[j, i] = 0.0
+        self._apply_recovery_reset(est, si, spp_pos, x_spp,
+                                   pos_sigma, vel_sigma)
 
         # 重置降级管理器到初始模式
         self._degrade.current_mode = self._degrade.initial_mode
@@ -2731,6 +2934,9 @@ class TcIntegration:
         logger.warning(
             f"TC recovery_ok (t={t_gnss:.1f}): SPP pos={spp_pos}, "
             f"reset to mode={self._degrade.initial_mode}")
+        self._record_gnss_event(
+            t_gnss, accepted=False, recovery=True,
+            mode=self._degrade.initial_mode, reason="spp_recovery_reset")
         return True
 
     def _filter_widelane(self, healthy, x_src, P_src, idx_of):

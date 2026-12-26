@@ -13,15 +13,18 @@
 """
 import importlib.util
 import math
+from collections import deque
 from pathlib import Path
 from queue import Queue
 from threading import Event, Thread
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
 from src.core.data_types import (
+    GnssSolution,
     ImuMeasurement,
     InsState,
     OdometerMeasurement,
@@ -329,6 +332,56 @@ def test_lc_integration_applies_odometer_at_next_epoch():
     assert integ.motion.applied_counts["odometer"] == 1
     assert integ.last_qins == 3          # 约束量测更新标记
     assert len(integ.motion.pending_odometers) == 0
+
+
+def test_lc_consumes_gnss_at_exact_previous_imu_timestamp_once():
+    """An exact left-endpoint GNSS epoch must update and leave the queue."""
+    class SingleHeadReadDeque(deque):
+        """Fail fast if one GNSS epoch is reread without being consumed."""
+        def __init__(self):
+            super().__init__()
+            self.head_reads = 0
+
+        def __getitem__(self, index):
+            if index == 0:
+                self.head_reads += 1
+                assert self.head_reads <= 1, "GNSS queue head was not consumed"
+            return super().__getitem__(index)
+
+        def popleft(self):
+            value = super().popleft()
+            self.head_reads = 0
+            return value
+
+    integ = LcIntegration.__new__(LcIntegration)
+    integ.imupre = None
+    integ.imucur = None
+    integ.pending_gnss = SingleHeadReadDeque()
+    integ._imu_data_process_form = "rate"
+    integ.motion = SimpleNamespace(push_imu=Mock())
+    integ.est = SimpleNamespace(time_update=Mock())
+    integ._apply_constraints = Mock()
+    integ._apply_gnss_update = Mock()
+    integ._emit_output = Mock()
+    integ.last_qins = 2
+
+    timestamp = 1_000.0
+    integ.add_imu(make_imu(timestamp))
+    gnss = GnssSolution(
+        timestamp=timestamp, week=0, position=np.zeros(3), quality=2,
+        num_sv=8, sd=np.ones(3),
+    )
+    integ.add_gnss(gnss)
+
+    integ.add_imu(make_imu(timestamp + 0.01))
+    assert len(integ.pending_gnss) == 0
+    integ._apply_gnss_update.assert_called_once_with(gnss)
+    integ._emit_output.assert_called_once_with(3)
+
+    # Subsequent IMU epochs must not replay the already-consumed GNSS sample.
+    integ.add_imu(make_imu(timestamp + 0.02))
+    assert integ._apply_gnss_update.call_count == 1
+    assert integ._emit_output.call_count == 1
 
 
 # ------------------------------------------------------ 5. 输入流装配
