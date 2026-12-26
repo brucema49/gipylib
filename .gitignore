@@ -1,4 +1,8 @@
 .pytest_cache/
+/.codebuddy/
+/.pytest-temp-road-12-19/
+/.pytest-temp-road-regression-12-19/
+/.road-test-temp-final/
 .superpowers/
 .worktrees/
 a-kfgins-data/
